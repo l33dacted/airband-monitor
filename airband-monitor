@@ -1,0 +1,127 @@
+#!/bin/zsh
+# Drive a bladeRF into monitor.py, restarting if the stream dies.
+#
+# bladeRF-cli has been seen to exit without an error roughly eighteen minutes
+# into a run, with nothing in the USB logs. Rather than chase that, the run is
+# cut into segments and restarted; each restart costs about six seconds of
+# baseline rebuild.
+set -u
+emulate -L zsh
+
+HERE="$(cd -P "$(dirname "$0")" && pwd)"
+LOW=${LOW:-118000000}
+HIGH=${HIGH:-137975000}
+STEP=${STEP:-25000}
+CENTER=${CENTER:-$(( LOW + (((HIGH - LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))}
+RATE=${RATE:-20000000}
+GAIN=${GAIN:-20}
+TOTAL=${TOTAL:-3600}
+SEGMENT=${SEGMENT:-600}
+EVENTS=${EVENTS:-$PWD/events.jsonl}
+CAPS=${CAPS:-$PWD/caps}
+
+usage() {
+  cat <<'USAGE'
+usage: airband-monitor [--total SECONDS] [--segment SECONDS] [--gain DB]
+                       [--center HZ] [--rate HZ] [--events FILE] [--caps DIR]
+                       [-- MONITOR ARGS...]
+
+Everything after -- is passed straight to monitor.py, so detector settings and
+--inject work from here too.
+Replace xxx.xxx with a channel in MHz.
+
+  airband-monitor --total 3600
+  airband-monitor --total 120 -- --inject xxx.xxx:-55:25:4 --no-capture
+USAGE
+}
+
+MONARGS=()
+while (( $# )); do
+  case "$1" in
+    --total)   TOTAL=$2; shift 2 ;;
+    --segment) SEGMENT=$2; shift 2 ;;
+    --gain)    GAIN=$2; shift 2 ;;
+    --center)  CENTER=$2; shift 2 ;;
+    --rate)    RATE=$2; shift 2 ;;
+    --events)  EVENTS=$2; shift 2 ;;
+    --caps)    CAPS=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --)        shift; MONARGS=("$@"); break ;;
+    *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+command -v bladeRF-cli >/dev/null || { echo "bladeRF-cli not found in PATH" >&2; exit 1; }
+bladeRF-cli -p >/dev/null 2>&1 || { echo "no bladeRF found; is it plugged in and free?" >&2; exit 1; }
+
+# Confirm the gain the device actually adopts. A gain written while the channel
+# is disabled is discarded without an error and the device stays at 60 dB, so
+# this check runs a short stream that exits cleanly and reads the value back.
+# Inside a segment the same print is buffered and lost when the stream is
+# killed, which is why the check is here instead.
+ACTUAL=$(bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+set bandwidth rx1 $RATE; set agc rx1 off; \
+rx config file=/dev/null format=bin n=$RATE; rx start; set gain rx1 $GAIN; \
+print gain rx1; rx wait" 2>/dev/null \
+  | awk '/Gain RX1 overall/ { print $4; exit }')
+if [[ -z $ACTUAL ]]; then
+  echo "warning: could not read the gain back from the device" >&2
+elif (( ACTUAL != GAIN )); then
+  echo "warning: asked for ${GAIN} dB, device adopted ${ACTUAL} dB" >&2
+fi
+
+FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
+RXLOG=${RXLOG:-$PWD/bladerf-cli.log}
+MON_PID=""; RX_PID=""
+cleanup() {
+  if [[ -n $RX_PID ]]; then
+    kill $RX_PID 2>/dev/null
+    sleep 0.5
+    kill -9 $RX_PID 2>/dev/null
+  fi
+  rm -f "$FIFO"
+}
+trap cleanup EXIT INT TERM
+
+START=$(date +%s); SEG=0
+while :; do
+  ELAPSED=$(( $(date +%s) - START ))
+  (( ELAPSED >= TOTAL )) && break
+  LEFT=$(( TOTAL - ELAPSED ))
+  (( LEFT < SEGMENT )) && THIS=$LEFT || THIS=$SEGMENT
+  SEG=$(( SEG + 1 ))
+  echo "--- segment $SEG, ${THIS}s, started $(date +%H:%M:%S) ---"
+
+  rm -f "$FIFO"; mkfifo "$FIFO"
+  python3 "$HERE/monitor.py" "$FIFO" --seconds "$THIS" --events "$EVENTS" \
+          --capture-dir "$CAPS" --center "$CENTER" --sample-rate "$RATE" "${MONARGS[@]}" &
+  MON_PID=$!
+  sleep 1
+  # Gain is set after "rx start", not before: on a bladeRF 2.0 a gain written
+  # while the channel is still disabled is silently discarded and the device
+  # stays at its maximum, 60 dB, which overloads the front end and fills the
+  # band with intermodulation. "print gain" puts the gain that actually took
+  # effect in the log, because this failed quietly for a long time.
+  bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+set bandwidth rx1 $RATE; set agc rx1 off; \
+rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
+print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
+  RX_PID=$!
+
+  wait $MON_PID
+  # SIGTERM first; bladeRF-cli blocked writing to a FIFO whose reader has gone
+  # has been seen to survive it, and a survivor holds the device so that every
+  # later segment fails with "no bladeRF device(s) available".
+  if [[ -n $RX_PID ]]; then
+    kill $RX_PID 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 $RX_PID 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -9 $RX_PID 2>/dev/null
+    wait $RX_PID 2>/dev/null
+    RX_PID=""
+  fi
+  sleep 2
+done
+echo "finished $(date +%H:%M:%S). events in $EVENTS"

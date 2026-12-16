@@ -1,0 +1,17 @@
+# Captured signals and run artefacts. Never commit these: the frequencies and
+# timestamps in them describe what is receivable at your location.
+caps/
+caps_done/
+*.cs16
+*.wav
+*.jsonl
+*.npy
+*.log
+*.fifo
+runlog.txt
+watchlog.txt
+
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
