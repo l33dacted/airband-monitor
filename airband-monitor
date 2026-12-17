@@ -21,6 +21,7 @@ STEP=${STEP:-25000}
 RATE=${RATE:-}
 TOTAL=${TOTAL:-3600}
 SEGMENT=${SEGMENT:-600}
+SEGMENT_SET=0
 EVENTS=${EVENTS:-$PWD/events.jsonl}
 CAPS=${CAPS:-$PWD/caps}
 RADIO=${RADIO:-auto}
@@ -77,7 +78,7 @@ while (( $# )); do
   case "$1" in
     --radio)   RADIO=$2; shift 2 ;;
     --total)   TOTAL=$2; shift 2 ;;
-    --segment) SEGMENT=$2; shift 2 ;;
+    --segment) SEGMENT=$2; SEGMENT_SET=1; shift 2 ;;
     --gain)    GAIN=$2; shift 2 ;;
     --lna)     LNA=$2; shift 2 ;;
     --vga)     VGA=$2; shift 2 ;;
@@ -181,6 +182,13 @@ fi
 EXTRA=(--format "$FORMAT" --radio-name "$RADIO")
 [[ -n $ONLY ]] && EXTRA+=(--only "$ONLY")
 if (( LISTEN )); then
+  # Segmenting restarts the stream on a timer, because bladeRF-cli has been
+  # seen to exit without an error partway through a long unattended run. The
+  # restart costs about six seconds, which for a capture run is nothing and
+  # for someone listening is the middle of a sentence. When a person is at
+  # the keyboard a dead radio is noticed immediately, so the timer is not
+  # worth what it costs: run in one piece unless --segment says otherwise.
+  (( SEGMENT_SET )) || SEGMENT=$TOTAL
   EXTRA+=(--audio --no-capture)
   [[ -n $DEVICE ]] && EXTRA+=(--audio-device "$DEVICE")
   [[ -n $RECDIR ]] && EXTRA+=(--record-dir "$RECDIR")
@@ -278,8 +286,18 @@ echo "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, format $FORMAT"
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
 RXLOG=${RXLOG:-$PWD/radio.log}
-MON_PID=""; RX_PID=""
+MON_PID=""; RX_PID=""; STOP=0; CLEANED=0
 cleanup() {
+  (( CLEANED )) && return
+  CLEANED=1
+  if [[ -n $MON_PID ]]; then
+    kill -TERM $MON_PID 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 $MON_PID 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -9 $MON_PID 2>/dev/null
+  fi
   if [[ -n $RX_PID ]]; then
     kill $RX_PID 2>/dev/null
     sleep 0.5
@@ -288,7 +306,14 @@ cleanup() {
   rm -f "$FIFO"
   restore_bias
 }
-trap cleanup EXIT INT TERM
+# An interrupt has to end the run, not just the segment it landed in. A trap
+# that only cleans up returns to where it was interrupted, and the loop below
+# then starts the next segment as if nothing had happened: the radio stops,
+# the panel comes back, and ctrl-c looks broken because nothing it does lasts
+# longer than two seconds.
+on_stop() { STOP=1; cleanup; exit 130 }
+trap cleanup EXIT
+trap on_stop INT TERM
 
 start_radio() {
   if [[ $RADIO == bladerf ]]; then
@@ -313,6 +338,10 @@ while :; do
   ELAPSED=$(( $(date +%s) - START ))
   (( ELAPSED >= TOTAL )) && break
   LEFT=$(( TOTAL - ELAPSED ))
+  # Starting the radio costs about five seconds. A tail shorter than that is
+  # mostly startup and the figures it prints say more about tuning than about
+  # the air, so stop instead of collecting it.
+  (( LEFT < 8 )) && break
   (( LEFT < SEGMENT )) && THIS=$LEFT || THIS=$SEGMENT
   SEG=$(( SEG + 1 ))
   echo "--- segment $SEG, ${THIS}s, started $(date +%H:%M:%S) ---"
@@ -326,6 +355,7 @@ while :; do
   start_radio
 
   wait $MON_PID
+  (( STOP )) && break
   # SIGTERM first; a radio blocked writing to a FIFO whose reader has gone has
   # been seen to survive it, and a survivor holds the device so that every
   # later segment fails for want of one.
@@ -339,6 +369,7 @@ while :; do
     wait $RX_PID 2>/dev/null
     RX_PID=""
   fi
+  (( STOP )) && break
   sleep 2
 done
 echo "finished $(date +%H:%M:%S). events in $EVENTS"

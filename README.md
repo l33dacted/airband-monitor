@@ -224,7 +224,7 @@ For the launcher, before the `--`:
 | Option | Default | Notes |
 |:--|:--|:--|
 | `--total` | 3600 s | Length of the whole run. |
-| `--segment` | 600 s | The stream is restarted this often, because `bladeRF-cli` has been seen to exit without an error partway through a long run. A restart costs about six seconds of baseline. |
+| `--segment` | 600 s, or the whole run with `--listen` | The stream is restarted this often, because `bladeRF-cli` has been seen to exit without an error partway through a long run. A restart costs about six seconds of baseline. |
 | `--gain` | 20 dB | Set it from a sweep. Too much gain saturates the front end and manufactures detections. Watch the `clipped` count and keep it near zero. |
 | `--radio` | probe | `bladerf` or `hackrf`. |
 | `--center` | middle of the band | Held 12.5 kHz off the channel grid, so the receiver's DC spike lands between two channels instead of inside one. Keep that offset if you move it. With one channel named and a rate too narrow for the band, it is that channel plus half a step instead. |
@@ -302,6 +302,8 @@ be. A floor measured on a HackRF this way is optimistic.
 
 | Symptom | Likely cause | What to do |
 |:--|:--|:--|
+| ctrl-c does not stop it | Fixed. A trap that only cleaned up used to return to the loop, which started the next segment. | Update. One ctrl-c now ends the run and exits 130. |
+| `done.` mid-listen, then it starts again | The stream is restarted on a timer to survive `bladeRF-cli` exiting silently on a long unattended run. | `--listen` no longer segments; pass `--segment` to get it back. |
 | No panel, only log lines | The window is under 78 columns or 16 rows, or the output is piped. | It says which on the first line. Widen the window; the panel drops its traces to fit a short one. |
 | Panel, but nothing audible | The player exited. | The squelch field reads `PLAYER STOPPED` with the reason beside it. Usually ffmpeg is missing: `brew install ffmpeg`. |
 | `radio produced no samples within 30 s` | `bladeRF-cli` did not start, or quit during setup | read `bladerf-cli.log` |

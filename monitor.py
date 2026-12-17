@@ -23,6 +23,7 @@ import fcntl
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -459,6 +460,18 @@ def main(argv=None):
         if keys.enabled:
             keys.bind("r", lambda: _toggle(speaker, args.record_dir))
         control.on_signal(lambda: _toggle(speaker, args.record_dir))
+
+    # SIGTERM is how the launcher ends a segment and how cleanup stops this.
+    # Python's default is to stop the process where it stands, which skips the
+    # cleanup below and leaves the terminal's scrolling region set, so every
+    # later command is squeezed into the bottom few lines of the window. Turned
+    # into an exception it takes the same path as ctrl-c.
+    def _term(_signum, _frame):
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, _term)
+    except (ValueError, OSError):
+        pass
 
     dash = dashboard.Dashboard(enabled=not (args.no_dashboard or args.quiet))
     if not args.quiet and not args.no_dashboard and not dash.enabled and dash.why:
