@@ -360,6 +360,15 @@ class Speaker:
     # it may only climb while the detector says the channel is live, it can
     # afford to be four times quicker, which is worth 4 dB on a signal weak
     # enough that the detector flickers.
+    # A broadcast signal is levelled at the transmitter, so riding it again
+    # here only squashes what is left: the quiet tail of a note comes up to
+    # meet the note, and the result rings. Subclasses that expect a levelled
+    # input turn this off.
+    AGC = True
+    # The speech band for AM. A subclass that shapes its own audio, as the FM
+    # ones do inside their demodulator, sets VOICE_HI to None.
+    VOICE_LO = 300.0
+    VOICE_HI = 3400.0
     AGC_FALL = 0.7
     AGC_RISE = 0.2
 
@@ -409,6 +418,19 @@ class Speaker:
         self._rec = None
         self._ctl = queue.Queue()
         self._agc = 1.0
+        # A one-pole DC blocker at about 20 Hz, and the speech band above it.
+        # Both keep their state between blocks: that is the whole point.
+        r = 1.0 - 2.0 * np.pi * 20.0 / out_rate
+        self._b_dc, self._a_dc = np.array([1.0, -1.0]), np.array([1.0, -r])
+        self._zi_dc = np.zeros(1)
+        nyq = out_rate / 2.0
+        if self.VOICE_HI and self.VOICE_HI < nyq * 0.95:
+            self._b_voice = firwin(255, [self.VOICE_LO / nyq,
+                                         self.VOICE_HI / nyq], pass_zero=False)
+            self._zi_voice = np.zeros(len(self._b_voice) - 1)
+        else:
+            self._b_voice = None
+            self._zi_voice = None
         self._q = queue.Queue(maxsize=depth)
         self._proc = None
         self._wav = None
@@ -422,6 +444,25 @@ class Speaker:
         self._wav_path = wav_path
         self._t = threading.Thread(target=self._run, name="audio", daemon=True)
         self._t.start()
+
+    def _shape(self, env):
+        """Carrier out, speech band kept. Both with memory.
+
+        Subtracting each block's own mean removed the carrier, but the carrier
+        moves, so the figure subtracted jumped at every block boundary and put
+        a step into the audio several times a second. A one-pole blocker with
+        state carried across blocks takes out the same DC and leaves no seam.
+
+        Then the speech band. There was no audio filter here at all, so
+        everything the channel passed came through: a measured airband
+        transmission had a third of its power outside 300 to 3400 Hz, which is
+        hiss above the voice and rumble below it and nothing that helps.
+        """
+        y, self._zi_dc = lfilter(self._b_dc, self._a_dc, env, zi=self._zi_dc)
+        if self._b_voice is not None:
+            y, self._zi_voice = lfilter(self._b_voice, [1.0], y,
+                                        zi=self._zi_voice)
+        return y.astype(np.float32)
 
     def _run(self):
         try:
@@ -447,9 +488,7 @@ class Speaker:
                 if offset is not None:
                     self.demod.set_offset(offset)
                 env = self.demod.feed(np.frombuffer(block, dtype="<i2"))
-                # Remove the carrier, which is the envelope's mean, and leave
-                # only the modulation.
-                env = env - env.mean()
+                env = self._shape(env)
                 if hold:
                     self.gate.hold()
                 was_open = self.gate.open
@@ -479,7 +518,7 @@ class Speaker:
                     # weak signal is brought up but the floor under it is not
                     # brought up with it.
                     peak = float(np.abs(audio).max())
-                    if peak > 1e-6:
+                    if peak > 1e-6 and self.AGC:
                         want = min(0.6 / peak, self._agc_floor * self.AGC_RANGE)
                         # The gain may always come down, and may only go up
                         # while the detector still says the channel is live.

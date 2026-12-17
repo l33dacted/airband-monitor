@@ -57,6 +57,15 @@ before you pressed it are kept too, so a transmission you decide halfway
 through is worth keeping is not half missing. Files are named by channel and
 by the time of their first sample.
 
+## Modes
+
+`am`, `nfm` and `wbfm`. Which one a run uses is read off the frequency, so a
+band or a channel is usually all that needs naming; `--mode` overrides it.
+`wbfm` is broadcast FM: 75 kHz deviation, audio to 15 kHz, 50 us de-emphasis,
+no AGC and no squelch, because a station is levelled before it is transmitted
+and never stops. `am` and `nfm` recover voice, so both keep the AGC, and the
+audio is held to 300-3400 Hz.
+
 ## Bands
 
 A band wider than the radio sees at one tuning is swept: the tuner moves
@@ -89,6 +98,7 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--listen` | off | play the audio |
 | `--device` | system | audio output, from `--list-devices` |
 | `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
+| `--no-squelch` | off | keep the gate open whatever the detector says, for a carrier that never stops |
 | `--audio-bw` | 7000 Hz | channel width to demodulate, as a receiver counts it |
 | `--total` `--segment` | 3600 / 600 | how long to run, and how often to restart the radio |
 

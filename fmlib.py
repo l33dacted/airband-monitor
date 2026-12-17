@@ -188,11 +188,44 @@ class FMSpeaker(audiolib.Speaker):
     DEVIATION = 2500.0
     SQUELCH = 0.35
     DEEMPHASIS = True
+    DEMOD = None             # set below, once FMDemod is a name
+    PASSBAND = 6000.0
+    VOICE_HI = None          # FMDemod already bandpasses its own output
 
     def __init__(self, *a, **kw):
-        passband = kw.pop("passband", 6000.0)
+        passband = kw.pop("passband", self.PASSBAND)
         super().__init__(*a, passband=passband, **kw)
-        self.demod = FMDemod(self.demod.offset_hz, self.demod.in_rate,
+        self.demod = (self.DEMOD or FMDemod)(
+                             self.demod.offset_hz, self.demod.in_rate,
                              self.demod.out_rate, passband=passband,
                              deviation=self.DEVIATION, squelch=self.SQUELCH,
                              deemphasis=self.DEEMPHASIS)
+
+
+FMSpeaker.DEMOD = FMDemod
+
+
+class WBFMDemod(FMDemod):
+    """Broadcast FM: the same discriminator, twenty times the deviation.
+
+    A station on 88 to 108 MHz swings 75 kHz and carries audio to 15 kHz, so
+    a narrowband channel reads a tenth of it and recovers a distorted scrap.
+    Nothing here is clever; the constants are simply the broadcast ones.
+
+    Mono only. Stereo lives on a 38 kHz subcarrier locked to a 19 kHz pilot,
+    and recovering it is a second job, not a different setting.
+    """
+
+    AUDIO_HI = 15000.0       # the top of broadcast audio
+    AUDIO_LO = 30.0          # it is music, so the bottom stays in
+    NOISE_LO = 17000.0       # above the audio, below a 40 kHz Nyquist
+    DEEMPH_US = 50.0         # Korea and Europe. The Americas and Japan use 75
+
+
+class WBFMSpeaker(FMSpeaker):
+    DEVIATION = 75000.0
+    SQUELCH = 0.5            # a broadcast carrier is strong or it is absent
+    DEEMPHASIS = True
+    DEMOD = WBFMDemod
+    PASSBAND = 100000.0      # the channel, not the voice band
+    AGC = False              # already levelled before it was transmitted

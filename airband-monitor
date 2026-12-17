@@ -250,30 +250,58 @@ esac
 # whatever band was left over, which with no --band is the airband, so asking
 # for a channel anywhere else was refused and told to say it again as --band.
 # A named channel is a band of one: build the band around it.
+# What a range is used for decides how it is modulated and how wide its
+# channels are, and getting either wrong turns a clear signal into noise: a
+# broadcast station read as narrowband FM is a distorted scrap, and an air
+# transmission read as FM is nothing at all. One table, so a frequency is
+# enough and the flags are only for arguing with it.
+#
+#        low         high        mode  step     what it is
+BANDPLAN=(
+  "87500000    108000000   wbfm  200000  broadcast FM"
+  "108000000   117975000   am    50000   navigation beacons"
+  "118000000   137975000   am    25000   air traffic"
+  "144000000   148000000   nfm   12500   amateur, 2 m"
+  "156000000   163000000   nfm   25000   marine VHF"
+  "225000000   399975000   am    25000   aeronautical UHF"
+  "430000000   440000000   nfm   12500   amateur, 70 cm"
+  "440000000   470000000   nfm   12500   business and public service"
+)
+plan_for() {   # $1 low, $2 high -> "mode step what", or nothing
+  local lo=$1 hi=$2 row l h m st rest
+  for row in $BANDPLAN; do
+    read l h m st rest <<< "$row"
+    (( lo >= l && hi <= h )) && { print -r -- "$m $st $rest"; return 0 }
+  done
+  return 1
+}
 if [[ -n $ONLY && -z $LOW ]]; then
   OHZ=$(printf '%.0f' $(( ONLY * 1000000 )))
-  if (( OHZ >= 118000000 && OHZ <= 137975000 )); then
-    (( MODE_SET )) || MODE=am
-    STEP=${STEP:-25000}
-  else
-    (( MODE_SET )) || MODE=nfm
-    STEP=${STEP:-12500}
-  fi
+  # The same table the ranges use, so one channel and a band around it are
+  # not answered differently.
+  OPLAN=$(plan_for $OHZ $OHZ) || OPLAN="nfm 12500 an unlisted range"
+  read OMODE OSTEP OWHAT <<< "$OPLAN"
+  (( MODE_SET )) || MODE=$OMODE
+  STEP=${STEP:-$OSTEP}
   # A whole number of steps either side, so the named channel lands exactly on
   # the grid instead of half a channel off it.
   LOW=$(( OHZ - 80 * STEP )); HIGH=$(( OHZ + 80 * STEP ))
-  say "--only ${ONLY} MHz with no --band: watching $(( 160 * STEP / 1000 )) kHz around it, $MODE"
+  say "--only ${ONLY} MHz with no --band: $OWHAT, so $MODE, watching $(( 160 * STEP / 1000 )) kHz around it"
 fi
-# A range inside the airband is air traffic whatever its name, and air
-# traffic is AM. Naming the mode still wins: this only fills the gap.
-if (( ! MODE_SET )) && [[ -n $LOW ]] && (( LOW >= 118000000 && HIGH <= 137975000 )); then
-  MODE=am; STEP=${STEP:-25000}
-  say "118 to 138 MHz is the airband, so AM. Pass --mode nfm to override"
+if [[ -n $LOW ]]; then
+  PLAN=$(plan_for $LOW $HIGH) || PLAN=""
+  if [[ -n $PLAN ]]; then
+    read PMODE PSTEP PWHAT <<< "$PLAN"
+    (( MODE_SET )) || { MODE=$PMODE
+      say "$(( LOW / 1000000 )) to $(( HIGH / 1000000 )) MHz is $PWHAT, so $PMODE. --mode overrides" }
+    STEP=${STEP:-$PSTEP}
+  fi
 fi
 case $MODE in
   am)  LOW=${LOW:-118000000}; HIGH=${HIGH:-137975000}; STEP=${STEP:-25000} ;;
   nfm) LOW=${LOW:-144000000}; HIGH=${HIGH:-145997500}; STEP=${STEP:-12500} ;;
-  *) print -u2 -- "--mode must be am or nfm"; exit 2 ;;
+  wbfm) LOW=${LOW:-88000000}; HIGH=${HIGH:-107900000}; STEP=${STEP:-200000} ;;
+  *) print -u2 -- "--mode must be am, nfm or wbfm"; exit 2 ;;
 esac
 # Below the radio's own floor nothing downstream can help, so stop here
 # rather than tune somewhere else and report that the channels are missing.
@@ -494,6 +522,7 @@ fi
 say "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, bandwidth $BW_SHOWN Hz, format $FORMAT"
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
+CTRL="${FIFO%.fifo}.ctrl"   # radio commands, for changing gain and filter live
 RXLOG=${RXLOG:-$PWD/radio.log}
 MON_PID=""; RX_PID=""; STOP=0; CLEANED=0; SHORT_FAILS=0; MON_RC=0
 cleanup() {
@@ -512,7 +541,8 @@ cleanup() {
     sleep 0.5
     kill -9 $RX_PID 2>/dev/null
   fi
-  rm -f "$FIFO"
+  exec 7>&- 2>/dev/null
+  rm -f "$FIFO" "$CTRL"
   restore_bias
 }
 # An interrupt has to end the run, not just the segment it landed in. A trap
@@ -531,10 +561,25 @@ start_radio() {
     # stays at its maximum, 60 dB, which overloads the front end and fills the
     # band with intermodulation. "print gain" puts the gain that actually took
     # effect in the log, because this failed quietly for a long time.
-    bladeRF-cli -e "set frequency rx1 $SEG_CENTER; set samplerate rx1 $RATE; \
-set bandwidth rx1 $BW; set agc rx1 off; \
-rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
-print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
+    # Commands arrive on a FIFO rather than in one -e string, so the gain and
+    # the filter can still be changed once the radio is running: bladeRF-cli
+    # goes on reading stdin while rx runs, and a line written there takes
+    # effect on the live stream. Opening the FIFO read-write here keeps this
+    # shell holding it open, so the child's own open does not block and it
+    # does not see EOF and quit as soon as the setup lines run out.
+    rm -f "$CTRL"; mkfifo "$CTRL"
+    exec 7<>"$CTRL"
+    bladeRF-cli -i < "$CTRL" >>"$RXLOG" 2>&1 &
+    RX_PID=$!
+    print -u 7 -- "set frequency rx1 $SEG_CENTER"
+    print -u 7 -- "set samplerate rx1 $RATE"
+    print -u 7 -- "set bandwidth rx1 $BW"
+    print -u 7 -- "set agc rx1 off"
+    print -u 7 -- "rx config file=$FIFO format=bin n=0"
+    print -u 7 -- "rx start"
+    print -u 7 -- "set gain rx1 $GAIN"
+    print -u 7 -- "print gain rx1"
+    return
   else
     hackrf_transfer -r "$FIFO" -f "$SEG_CENTER" -s "$RATE" -b "$BBFILT" \
       -l "$LNA" -g "$VGA" -a "$AMP" -p 0 >>"$RXLOG" 2>&1 &
@@ -549,7 +594,7 @@ print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
 USABLE=$(( RATE * 9 / 10 ))
 SPAN=$(( HIGH - LOW + STEP ))
 NWIN=1
-if (( SPAN > USABLE )); then
+if (( SPAN > USABLE && ! SINGLE )); then
   NWIN=$(( (SPAN + USABLE - 1) / USABLE ))
   say "$(( SPAN / 1000000 )) MHz is wider than the $(( USABLE / 1000000 )) MHz one tuning sees, so it is swept in $NWIN windows, one a segment"
   # Not a prediction: at 20 MSPS a segment costs about twice its own length in
@@ -557,6 +602,9 @@ if (( SPAN > USABLE )); then
   # is guessing the throughput. The run says at the end which ones it saw.
   COVERED=""
 fi
+
+CTRLARG=()
+[[ $RADIO == bladerf ]] && CTRLARG=(--radio-control "$CTRL")
 
 START=$(date +%s); SEG=0
 while :; do
@@ -603,6 +651,7 @@ while :; do
   rm -f "$FIFO"; mkfifo "$FIFO"
   python3 "$HERE/monitor.py" "$FIFO" --seconds "$THIS" --events "$EVENTS" \
           --capture-dir "$CAPS" --center "$SEG_CENTER" --sample-rate "$RATE" \
+          --gain "$GAIN" --bandwidth "$BW" "${CTRLARG[@]}" \
           --low "$SEG_LOW" --high "$SEG_HIGH" \
           "${EXTRA[@]}" "${MONARGS[@]}" &
   MON_PID=$!

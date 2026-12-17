@@ -61,6 +61,10 @@ MODE_DEFAULTS = {
     #        channel    integrated   audio out   demodulated
     "am":  {"step": 25e3,  "halfbw": 3.5e3, "audio_rate": 16000, "audio_bw": 7000.0},
     "nfm": {"step": 12.5e3, "halfbw": 6.25e3, "audio_rate": 25000, "audio_bw": 12500.0},
+    # 40 kHz, not 48: the audio rate has to divide the sample rate, and the
+    # rates this radio runs at are powers of ten. 15 kHz of audio fits under
+    # a 20 kHz Nyquist with room to spare.
+    "wbfm": {"step": 200e3, "halfbw": 100e3, "audio_rate": 40000, "audio_bw": 200000.0},
 }
 
 NFFT = 8192              # 2441 Hz bins at 20 MSPS
@@ -85,8 +89,7 @@ def grid_offset_centre(lo, hi, step):
 def _toggle(speaker, directory):
     """Start or stop a recording, and say which on the log."""
     now = speaker.record_toggle(directory)
-    print(dashboard.line("rec", "recording %s" % ("started" if now else "stopped")),
-          flush=True)
+    dash.log(dashboard.line("rec", "recording %s" % ("started" if now else "stopped")))
 
 
 def frame_samples(rate, frame_ms):
@@ -101,6 +104,28 @@ def frame_samples(rate, frame_ms):
     """
     n = int(round(rate * frame_ms / 1000.0 / FRAME_UNIT)) * FRAME_UNIT
     return max(n, NFFT * 2)
+
+
+def _keyhelp(speaker, radio):
+    bits = []
+    if radio.enabled:
+        bits += ["gG gain", "bB filter"]
+    bits += ["tT squelch", "c cap", "n group", "[ ] scroll"]
+    if speaker is not None:
+        bits += ["vV vol", "r rec"]
+    return "  ".join(bits)
+
+
+def _bump(args, name, by, lo, hi):
+    setattr(args, name, max(lo, min(hi, getattr(args, name) + by)))
+
+
+def _flip(args, name):
+    setattr(args, name, not getattr(args, name))
+
+
+def _scale(speaker, by):
+    speaker.gain = max(0.1, min(50.0, speaker.gain * by))
 
 
 warn_dropped = [None]
@@ -307,12 +332,21 @@ def main(argv=None):
                          "offset from the grid so the DC spike lands between two "
                          "channels rather than inside one")
     rf.add_argument("--sample-rate", type=float, default=20e6, help="sample rate in Hz")
-    rf.add_argument("--mode", choices=("am", "nfm"), default="am",
+    rf.add_argument("--mode", choices=("am", "nfm", "wbfm"), default="am",
                     help="how the channel is modulated. am for the airband, "
                          "nfm for the amateur, marine and business bands above "
                          "it. The detector is the same either way: it measures "
                          "power against each channel's own baseline, which a "
                          "carrier raises whatever rides on it")
+    rf.add_argument("--gain", type=float, default=float("nan"),
+                    help="the gain the radio was started at, in dB. Shown on "
+                         "the panel, and the point the keys adjust from")
+    rf.add_argument("--bandwidth", type=float, default=float("nan"),
+                    help="the analogue filter the radio was started at, in Hz. "
+                         "Shown on the panel, and adjustable with the keys")
+    rf.add_argument("--radio-control", metavar="FIFO",
+                    help="where to write commands for a running bladeRF, so "
+                         "gain and filter can be changed without restarting it")
     rf.add_argument("--low", type=float, default=118e6, help="first channel in Hz")
     rf.add_argument("--high", type=float, default=137.975e6, help="last channel in Hz")
     rf.add_argument("--step", type=float, help="channel spacing in Hz")
@@ -364,10 +398,15 @@ def main(argv=None):
                           "distance from its centre. An airband voice channel "
                           "carries almost nothing above 2 kHz of audio, so "
                           "narrowing this throws away hiss and not speech")
-    aud.add_argument("--deviation", type=float, default=2500.0, metavar="HZ",
+    aud.add_argument("--deviation", type=float, default=None, metavar="HZ",
                      help="nfm only: the deviation a full-scale signal has. "
                           "2500 for 12.5 kHz channels, 5000 for 25 kHz")
-    aud.add_argument("--squelch", type=float, default=0.35, metavar="FRAC",
+    aud.add_argument("--no-squelch", action="store_true",
+                     help="keep the audio gate open whatever the detector "
+                          "says. For a carrier that is always on, such as a "
+                          "broadcast station, which raises its own baseline "
+                          "until it looks like an empty channel")
+    aud.add_argument("--squelch", type=float, default=None, metavar="FRAC",
                      help="nfm only: how much hiss above the speech is still "
                           "a signal, 0 to 1. An FM discriminator with no "
                           "carrier under it plays full scale noise, so this "
@@ -445,6 +484,10 @@ def main(argv=None):
     for name, value in MODE_DEFAULTS[args.mode].items():
         if getattr(args, name) is None:
             setattr(args, name, value)
+    # A broadcast run with a working squelch is a silent run, so wbfm brings
+    # the open gate with it. --squelch is still there to argue with.
+    if args.mode == "wbfm":
+        args.no_squelch = True
 
     # Before anything is printed: a log file should stay a log file.
     dashboard.use_colour(sys.stdout.isatty())
@@ -469,21 +512,25 @@ def main(argv=None):
     center = args.center or grid_offset_centre(args.low, args.high, args.step)
     excluded = [float(x) * 1e6 for x in args.exclude.split(",") if x.strip()]
     only = [float(x) * 1e6 for x in args.only.split(",") if x.strip()]
+    # The panel is made before anything is logged, not after the radio is set
+    # up, because it owns the log buffer now: a line printed before it existed
+    # would be wiped by the screen it clears when it starts.
+    dash = dashboard.Dashboard(enabled=not (args.no_dashboard or args.quiet))
+
     chans, starts, ends = build_channels(
         center, rate, args.low, args.high, args.step, args.halfbw, excluded, only)
     nch = len(chans)
     if warn_dropped[0] and not args.quiet:
         n, total, got_lo, got_hi = warn_dropped[0]
-        print(dashboard.line("warn",
+        dash.log(dashboard.line("warn",
               "%d of %d channels asked for are outside the %.0f MHz the radio "
               "sees at this tuning and are NOT being watched. Watching "
               "%.4f to %.4f MHz. Use a band this wide with the launcher, which "
               "sweeps across it, or tune to one slice at a time"
-              % (n, total, rate / 1e6, got_lo / 1e6, got_hi / 1e6)), flush=True)
+              % (n, total, rate / 1e6, got_lo / 1e6, got_hi / 1e6)))
     if excluded and not args.quiet:
-        print(dashboard.line("info", "ignoring %s MHz"
-                            % ", ".join("%.4f" % (x / 1e6) for x in excluded)),
-              flush=True)
+        dash.log(dashboard.line("info", "ignoring %s MHz"
+                            % ", ".join("%.4f" % (x / 1e6) for x in excluded)))
     # The contrast test asks whether a channel stands above its neighbours. On
     # a handful of channels there are no neighbours to speak of, the median of
     # an empty slice is nan, and every comparison against it is false, so the
@@ -491,19 +538,17 @@ def main(argv=None):
     # the rolling baseline still rejects anything that is steady.
     use_contrast = nch >= 5
     if only and not args.quiet:
-        print(dashboard.line("info", "watching only %s MHz"
-                             % ", ".join("%.4f" % (c / 1e6) for c in chans)),
-              flush=True)
+        dash.log(dashboard.line("info", "watching only %s MHz"
+                             % ", ".join("%.4f" % (c / 1e6) for c in chans)))
         if not use_contrast:
-            print(dashboard.line("info", "%d channel%s, so the neighbour-"
+            dash.log(dashboard.line("info", "%d channel%s, so the neighbour-"
                                  "contrast test is off"
-                                 % (nch, "" if nch == 1 else "s"), cont=True),
-                  flush=True)
+                                 % (nch, "" if nch == 1 else "s"), cont=True))
 
     if not args.quiet:
-        print(dashboard.line("info", "frame %d samples, %.0f ms, %.1f MiB"
+        dash.log(dashboard.line("info", "frame %d samples, %.0f ms, %.1f MiB"
                              % (CHUNK, CHUNK * 1000.0 / rate,
-                                CHUNK * in_bytes / 1048576.0)), flush=True)
+                                CHUNK * in_bytes / 1048576.0)))
 
     win = np.hanning(NFFT)
     offs = (np.linspace(0, CHUNK - NFFT, WINDOWS).astype(np.int64)) * 2
@@ -513,10 +558,9 @@ def main(argv=None):
     injectors = [parse_inject(t) for t in (args.inject or ())]
     if injectors and not args.quiet:
         for one in injectors:
-            print(dashboard.line("info", "injecting %.4f MHz at %.1f dBFS, %.0f s "
+            dash.log(dashboard.line("info", "injecting %.4f MHz at %.1f dBFS, %.0f s "
                                  "on every %.0f"
-                                 % (one[0] / 1e6, one[1], one[3], one[2])),
-                  flush=True)
+                                 % (one[0] / 1e6, one[1], one[3], one[2])))
 
     ring = deque(maxlen=args.pre_frames)
     writer = CaptureWriter(args.capture_queue
@@ -550,12 +594,19 @@ def main(argv=None):
             # to: it measures power per channel against that channel's own
             # baseline, which a carrier raises whatever is riding on it. Only
             # the audio differs, so only this is chosen by mode.
-            if args.mode == "nfm":
+            if args.mode in ("nfm", "wbfm"):
                 import fmlib
-                fmlib.FMSpeaker.DEVIATION = args.deviation
-                fmlib.FMSpeaker.SQUELCH = args.squelch
-                fmlib.FMSpeaker.DEEMPHASIS = not args.no_deemphasis
-                maker = fmlib.FMSpeaker
+                maker = (fmlib.WBFMSpeaker if args.mode == "wbfm"
+                         else fmlib.FMSpeaker)
+                # Only override what was actually asked for: the broadcast
+                # defaults are twenty times the narrowband ones, and writing
+                # the narrowband default over them is how wbfm would quietly
+                # become nfm with a wider channel.
+                if args.deviation is not None:
+                    maker.DEVIATION = args.deviation
+                if args.squelch is not None:
+                    maker.SQUELCH = args.squelch
+                maker.DEEMPHASIS = not args.no_deemphasis
             else:
                 maker = audiolib.Speaker
             speaker = maker(
@@ -567,12 +618,12 @@ def main(argv=None):
         except ValueError as exc:
             raise SystemExit("--audio-rate %d: %s" % (args.audio_rate, exc))
         if not args.quiet:
-            print(dashboard.line("info", "audio on: %s, squelch opens on a "
+            dash.log(dashboard.line("info", "audio on: %s, squelch opens on a "
                                  "detection and hangs %.1f s"
                                  % ("%.4f MHz" % (float(chans[sel]) / 1e6)
                                     if nch == 1 else
                                     "following whichever channel transmits",
-                                    args.audio_hang)), flush=True)
+                                    args.audio_hang)))
 
     device_name = ""
     if args.audio and args.audio_device is not None and not args.audio_cmd:
@@ -593,11 +644,46 @@ def main(argv=None):
     # Recording is started by hand, so there has to be a hand to start it.
     # A key is read from /dev/tty rather than stdin, because stdin may be the
     # IQ itself; a signal does the same job for anything without a terminal.
-    keys = None
-    if speaker is not None:
-        keys = control.Keys()
-        if keys.enabled:
+    radio = control.RadioControl(args.radio_control, args.gain, args.bandwidth)
+
+    # Keys exist whether or not anything is being listened to: the gain, the
+    # filter and the threshold are worth reaching for on a watching run too,
+    # and before this the only way to change any of them was to stop the run
+    # and start it again with different flags.
+    keys = control.Keys()
+    if keys.enabled:
+        if speaker is not None:
             keys.bind("r", lambda: _toggle(speaker, args.record_dir))
+        def _gain(by):
+            before = radio.gain
+            now = radio.step_gain(by)
+            dash.log(dashboard.line(
+                "info", "gain %.0f dB" % now if now != before
+                else "gain stays %.0f dB%s" % (now, "" if radio.enabled
+                                               else " (no control fifo)")))
+
+        def _filt(up):
+            before = radio.bandwidth
+            now = radio.step_bandwidth(up)
+            dash.log(dashboard.line(
+                "info", "filter %s" % dashboard._hz(now) if now != before
+                else "filter stays %s" % dashboard._hz(now)))
+
+        keys.bind("g", lambda: _gain(-3))
+        keys.bind("G", lambda: _gain(+3))
+        keys.bind("b", lambda: _filt(False))
+        keys.bind("B", lambda: _filt(True))
+        keys.bind("t", lambda: _bump(args, "threshold", -0.5, 0.0, 60.0))
+        keys.bind("T", lambda: _bump(args, "threshold", +0.5, 0.0, 60.0))
+        keys.bind("]", lambda: dash.scroll(+5))
+        keys.bind("[", lambda: dash.scroll(-5))
+        keys.bind("=", dash.scroll_end)
+        keys.bind("c", lambda: _flip(args, "no_capture"))
+        keys.bind("n", lambda: _flip(args, "no_group"))
+        if speaker is not None:
+            keys.bind("v", lambda: _scale(speaker, 0.8))
+            keys.bind("V", lambda: _scale(speaker, 1.25))
+    if speaker is not None:
         control.on_signal(lambda: _toggle(speaker, args.record_dir))
 
     # SIGTERM is how the launcher ends a segment and how cleanup stops this.
@@ -612,12 +698,11 @@ def main(argv=None):
     except (ValueError, OSError):
         pass
 
-    dash = dashboard.Dashboard(enabled=not (args.no_dashboard or args.quiet))
+    # Built further up, before the first log line: see there.
     if not args.quiet and not args.no_dashboard and not dash.enabled and dash.why:
         # Falling back to plain logging is reasonable; doing it without a word
         # is not, because the panel simply appears to be broken.
-        print(dashboard.line("info", "no panel: %s, so this is the log" % dash.why),
-              flush=True)
+        dash.log(dashboard.line("info", "no panel: %s, so this is the log" % dash.why))
     tuned = ("%.4f MHz" % (float(chans[0]) / 1e6) if nch == 1
              else "%d channels, %.3f-%.3f MHz"
                   % (nch, float(chans[0]) / 1e6, float(chans[-1]) / 1e6))
@@ -631,7 +716,9 @@ def main(argv=None):
         "frame_mib": CHUNK * in_bytes / 1048576.0,
         "band": (float(chans[0]), float(chans[-1])), "nch": nch,
         "device": device_name,
-        "keys": ("[r] record   [ctrl-c] stop" if keys and keys.enabled
+        "step": args.step,
+        "deemph": bool(getattr(speaker, "deemphasis", False)) if speaker else False,
+        "keys": (_keyhelp(speaker, radio) if keys and keys.enabled
                  else ("kill -USR1 %d to record" % os.getpid() if speaker
                        else "[ctrl-c] stop")),
     }
@@ -641,7 +728,6 @@ def main(argv=None):
     # that are ever used are what someone would want to tune to next.
     tally = {}
 
-    group_on = not args.no_group
     next_id = 0
     mark_frame = mark_wall = 0.0
     t0 = wall0 = time.time()
@@ -662,7 +748,7 @@ def main(argv=None):
             writer.finish()
             capturing = False
             if not args.quiet:
-                print(dashboard.line("capture", "written  %s" % cap_name), flush=True)
+                dash.log(dashboard.line("capture", "written  %s" % cap_name))
 
     try:
         while frame < target:
@@ -768,6 +854,7 @@ def main(argv=None):
                 # ten channels, each with its own event, which is the opposite
                 # of naming the frequency something is on. Group the channels
                 # that are live at once and carry the group, not its parts.
+                group_on = not args.no_group
                 groups = clusters(hot, args.group_gap) if group_on else [
                     (c, c) for c in sorted(hot)]
                 # Bridging neighbours belongs to the grouping, not to the
@@ -840,7 +927,7 @@ def main(argv=None):
                                          % (ev["clock"], ev["mhz"], wide,
                                             ev["dur"], ev["snr"]))
                         if not args.quiet:
-                            print(dashboard.line("event", state["last"]), flush=True)
+                            dash.log(dashboard.line("event", state["last"]))
 
                 ripe = [k for k, a in active.items() if a["held"] == hold_for]
                 if ripe and not capturing and not args.no_capture and ncap < args.max_captures:
@@ -863,18 +950,22 @@ def main(argv=None):
                         # channel from the one being captured whenever more
                         # than one was live, and is not bound at all on a
                         # frame where that loop did not run.
-                        print(dashboard.line("capture", "started  %.4f MHz "
+                        dash.log(dashboard.line("capture", "started  %.4f MHz "
                                              "at t=%.1f s"
                                              % (float(chans[c0]) / 1e6,
-                                                frame * CHUNK / rate)),
-                              flush=True)
+                                                frame * CHUNK / rate)))
 
             if speaker is not None:
                 # Every frame is fed, open or shut: the filters carry state
                 # between blocks and skipping one puts a step in the middle of
                 # the audio. Only the gate decides what is heard.
                 retune = None
-                live = sel in hot
+                # A broadcast station never stops, so the baseline it is
+                # measured against rises to meet it and the detector sees a
+                # flat channel: nothing to open the gate, and silence. The
+                # detector is right -- there is no event -- so the gate is
+                # told to stay open rather than the detector made to lie.
+                live = True if args.no_squelch else (sel in hot)
                 if not live and hot and nch > 1 and not speaker.gate.open:
                     sel = sorted(hot)[0]
                     retune = float(chans[sel]) - center
@@ -908,6 +999,15 @@ def main(argv=None):
                     rec_name=(os.path.basename(speaker.rec_path)
                               if speaker and speaker.rec_path else ""),
                     preroll=(speaker.preroll_seconds if speaker else 0.0),
+                    # Read fresh every frame, because the keys move them:
+                    # a panel showing what the run was started with would be
+                    # wrong the moment anything was turned.
+                    gain=radio.gain, bandwidth=radio.bandwidth,
+                    threshold=args.threshold,
+                    capture_on=not args.no_capture,
+                    group_on=not args.no_group,
+                    contrast_on=use_contrast,
+                    volume=(speaker.gain if speaker else 0.0),
                     elapsed=recv, realtime=recv / max(now - t0, 1e-6),
                     open=bool(speaker and speaker.gate.open),
                     listening=("%.4f MHz" % (float(chans[sel]) / 1e6)) if speaker else "",
@@ -935,19 +1035,19 @@ def main(argv=None):
                 now_x = (received - mark_frame) / span if span > 0 else 0.0
                 mark_frame, mark_wall = received, elapsed
                 if not args.quiet:
-                    print(dashboard.line("info",
+                    dash.log(dashboard.line("info",
                           "%.0fs in %.0fs \u00b7 %.2fx now, %.2fx avg \u00b7 "
                           "%d event%s \u00b7 %d impulse \u00b7 %d clipped"
                           % (received, elapsed, now_x, received / elapsed,
                              len(events), "" if len(events) == 1 else "s",
-                             impulses, clipped)), flush=True)
+                             impulses, clipped)))
                 if frame > 285 and now_x < 0.5:
-                    print(dashboard.line("warn", "%.2fx realtime over the last "
+                    dash.log(dashboard.line("warn", "%.2fx realtime over the last "
                           "%.0f s, so the band went unwatched for most of it"
-                          % (now_x, span)), flush=True)
+                          % (now_x, span)))
     except (EOFError, KeyboardInterrupt) as exc:
         if not args.quiet:
-            print(dashboard.line("info", "stopped: %s" % exc), flush=True)
+            dash.log(dashboard.line("info", "stopped: %s" % exc))
     finally:
         for a in active.values():
             if a["held"] >= args.min_frames:
@@ -970,24 +1070,22 @@ def main(argv=None):
         if speaker is not None:
             speaker.stop()
             if speaker.failed:
-                print(dashboard.line("error", "audio stopped: %s" % speaker.failed), flush=True)
+                dash.log(dashboard.line("error", "audio stopped: %s" % speaker.failed))
             if speaker.dropped:
-                print(dashboard.line("warn", "dropped %d audio block%s; the "
+                dash.log(dashboard.line("warn", "dropped %d audio block%s; the "
                       "player could not keep up"
-                      % (speaker.dropped, "" if speaker.dropped == 1 else "s")),
-                      flush=True)
+                      % (speaker.dropped, "" if speaker.dropped == 1 else "s")))
         fo.close()
         if args.source != "-":
             src.close()
         elapsed = max(time.time() - t0, 1e-3)
         if writer.failed:
-            print(dashboard.line("error", "capture writing failed: %s" % writer.failed),
-              flush=True)
+            dash.log(dashboard.line("error", "capture writing failed: %s" % writer.failed))
         if writer.dropped:
-            print(dashboard.line("warn", "the disk could not keep up: dropped %d "
+            dash.log(dashboard.line("warn", "the disk could not keep up: dropped %d "
                   "capture blocks and deleted %d incomplete recording%s"
                   % (writer.dropped, writer.discarded,
-                     "" if writer.discarded == 1 else "s")), flush=True)
+                     "" if writer.discarded == 1 else "s")))
         print(dashboard.rule("%d event%s in %.0fs \u00b7 %.2fx \u00b7 "
                              "%d impulse \u00b7 %d clipped"
                              % (len(events), "" if len(events) == 1 else "s",
@@ -1019,8 +1117,7 @@ def main(argv=None):
                     "realtime": round(frame * CHUNK / rate / max(elapsed, 1e-9), 3),
                 }) + "\n")
         except OSError as exc:
-            print(dashboard.line("warn", "could not write the run log: %s" % exc),
-                  flush=True)
+            dash.log(dashboard.line("warn", "could not write the run log: %s" % exc))
     return 0
 
 

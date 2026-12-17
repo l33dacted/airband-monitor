@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import re
+import collections
 import shutil
 import sys
 import time
@@ -27,6 +28,13 @@ CSI = "\033["
 OFF, DIM, BOLD = CSI + "0m", CSI + "2m", CSI + "1m"
 GREEN, YELLOW, RED, CYAN, WHITE = (CSI + c + "m" for c in
                                    ("32", "33", "31", "36", "37"))
+# The bright half of the palette, for the few things that should be read
+# before anything else on the panel, and a blue for the rules so the frame
+# stops competing with what is inside it.
+BGREEN, BYELLOW, BCYAN, BBLUE, BMAG = (CSI + c + "m" for c in
+                                       ("92", "93", "96", "94", "95"))
+LABEL = CSI + "38;5;245m"      # field names: present, not loud
+RULE = CSI + "38;5;240m"       # the box itself, quieter than the text
 ANSI = re.compile(r"\033\[[0-9;?]*[a-zA-Z]")
 BLOCKS = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 
@@ -140,6 +148,21 @@ def rule(text, width=None):
 
 def _field(label, value, width, lw=13):
     return _fit("%s%s%s : %s" % (DIM, label.rjust(lw), OFF, value), width)
+
+
+def _hz(v):
+    """A frequency as something short enough for a three-column field."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "?"
+    if v != v or v <= 0:
+        return "?"
+    if v >= 1e6:
+        return ("%.4g MHz" % (v / 1e6))
+    if v >= 1e3:
+        return ("%.4g kHz" % (v / 1e3))
+    return "%.0f Hz" % v
 
 
 def _hms(seconds):
@@ -426,12 +449,17 @@ class Dashboard:
     # (rows, trace_rows, traces): the panel in each size it will draw itself,
     # tallest first. Only the traces grow, because everything else is one line
     # of text that gains nothing from a second.
-    TIERS = ((21, 3, 2), (19, 2, 2), (17, 1, 2), (15, 1, 1), (12, 1, 0))
-    HEIGHT = 21
+    # Four rows taller than before, for the SET block. The shortest tiers drop
+    # it rather than grow: on a twelve-row panel the readings are the panel.
+    TIERS = ((25, 3, 2), (23, 2, 2), (21, 1, 2), (19, 1, 1), (12, 1, 0))
+    HEIGHT = 25
+    SET_ROWS = 19          # at or above this tier the settings are shown
     MIN_COLS = 78
     RIGHT = 40
 
     def __init__(self, enabled=True, stream=None, min_interval=0.1):
+        self._log = collections.deque(maxlen=self.LOG_KEEP)
+        self._scroll = 0
         self.stream = stream or sys.stdout
         self.enabled = bool(enabled) and self.stream.isatty()
         self.min_interval = min_interval
@@ -483,12 +511,37 @@ class Dashboard:
         return True
 
     _shown = []
+    LOG_KEEP = 4000
+
+    def log(self, text):
+        """One log line, into the panel's own scrollback.
+
+        The log used to be written straight to the terminal underneath a
+        scrolling region, which meant the lines that went off the top were
+        gone: a terminal does not keep what scrolls out of a region. Holding
+        them here instead is what makes scrolling back possible at all.
+        """
+        if not self.enabled:
+            print(text, flush=True)
+            return
+        self._log.append(text)
+        if self._scroll:
+            # Reading back: hold the view where it was put rather than
+            # dragging it along with every new line.
+            self._scroll = min(self._scroll + 1, max(0, len(self._log) - 1))
+
+    def scroll(self, by):
+        """Move the log window. Positive is back into the past."""
+        if not self.enabled:
+            return
+        self._scroll = max(0, min(len(self._log), self._scroll + by))
+
+    def scroll_end(self):
+        self._scroll = 0
 
     def _install(self):
         w = self.stream.write
-        w("\n" * self.HEIGHT)
-        w(CSI + "%d;%dr" % (self.HEIGHT + 1, self._rows))
-        w(CSI + "%d;1H" % self._rows)
+        w(CSI + "2J")                      # a clean screen to own
         w(CSI + "?25l")
         self.stream.flush()
 
@@ -499,31 +552,35 @@ class Dashboard:
         w = self.stream.write
         w(CSI + "r")
         w(CSI + "?25h")
-        w(CSI + "%d;1H" % self._rows)
-        w("\n")
+        w(CSI + "2J" + CSI + "1;1H")
+        # The panel owns the screen while it runs, so the log it was holding
+        # would go with it. Put it back on the terminal on the way out, where
+        # it can be scrolled and copied like any other command's output.
+        for ln in self._log:
+            w(ln + "\n")
         self.stream.flush()
 
     # -- box pieces ----------------------------------------------------------
 
     def _top(self, left, right):
-        return DIM + (TL + self._cap(left, self.L) + TT
+        return RULE + (TL + self._cap(left, self.L) + TT
                       + self._cap(right, self.R) + TR) + OFF
 
     def _mid(self, left, right):
-        return DIM + (LT + self._cap(left, self.L) + (X if right else BT)
+        return RULE + (LT + self._cap(left, self.L) + (X if right else BT)
                       + self._cap(right, self.R) + RT) + OFF
 
     def _joinwide(self, title, note=""):
         """A full-width header that closes the two columns above it."""
         left = self._cap(title, self.L, "")
-        return DIM + (LT + left + BT + self._cap("", self.R, note) + RT) + OFF
+        return RULE + (LT + left + BT + self._cap("", self.R, note) + RT) + OFF
 
     def _wide(self, title, note=""):
-        return DIM + (LT + self._cap(title, self.W - 2, note) + RT) + OFF
+        return RULE + (LT + self._cap(title, self.W - 2, note) + RT) + OFF
 
     def _open(self, title, note=""):
         """The panel's first rule, which has nothing above it to close."""
-        return DIM + (TL + self._cap(title, self.W - 2, note) + TR) + OFF
+        return RULE + (TL + self._cap(title, self.W - 2, note) + TR) + OFF
 
     def _bot(self, note=""):
         inner = self.W - 2
@@ -593,7 +650,7 @@ class Dashboard:
         out = []
         for i, (label, value) in enumerate(items):
             w = share if i < n - 1 else width - (share + gap) * (n - 1)
-            out.append(_fit("%s%s%s %s" % (DIM, label.ljust(8), OFF, value), w))
+            out.append(_fit("%s%s%s %s" % (LABEL, label.ljust(8), OFF, value), w))
         return (" " * gap).join(out)
 
     def _pair(self, a, b, width):
@@ -605,7 +662,7 @@ class Dashboard:
         width = max(width, 10)
         gap = 2
         half = (width - gap) // 2
-        return (_fit("%s%s%s %s" % (DIM, a[0].ljust(8), OFF, a[1]), half)
+        return (_fit("%s%s%s %s" % (LABEL, a[0].ljust(8), OFF, a[1]), half)
                 + " " * gap
                 + _fit("%s%s%s %s" % (DIM, b[0].ljust(8), OFF, b[1]),
                        width - half - gap))
@@ -659,10 +716,13 @@ class Dashboard:
             if not self._measure():
                 self.close()
                 return
-            self.stream.write(CSI + "%d;%dr" % (self.HEIGHT + 1, self._rows))
             self._shown = []                    # the size changed: repaint all
 
         lines = self._lines(st)[:self.HEIGHT]
+        # The log is drawn too, from this panel's own buffer, so the rows that
+        # went past can be scrolled back to. A terminal scrolling region
+        # cannot do that: what leaves a region is not kept anywhere.
+        lines += self._logrows(self._rows - len(lines))
         shown = getattr(self, "_shown", [])
         # Only the rows that changed. Most of the panel is still whatever it
         # was a tenth of a second ago, and rewriting all of it is what makes a
@@ -684,16 +744,39 @@ class Dashboard:
                           + "\0338" + CSI + "?25h")
         self.stream.flush()
 
+    def _logrows(self, height):
+        """The log window: a divider, then as much of the buffer as fits."""
+        if height <= 1:
+            return []
+        body = height - 1
+        n = len(self._log)
+        # _scroll counts rows back from the newest; 0 is live at the bottom.
+        end = max(0, n - self._scroll)
+        start = max(0, end - body)
+        rows = list(self._log)[start:end]
+        if self._scroll and n:
+            note = "%s%d back of %d  \u2191 ] \u2193 [  = live%s" % (
+                YELLOW, self._scroll, n, OFF)
+        else:
+            note = "%s%d line%s  ] to scroll back%s" % (
+                DIM, n, "" if n == 1 else "s", OFF)
+        out = [self._logdiv(note)]
+        for r in rows:
+            out.append(_fit(r, self.W))
+        while len(out) < height:
+            out.append(" " * self.W)
+        return out[:height]
+
+    def _logdiv(self, note):
+        inner = self.W - 2
+        vis = _vis(note)
+        if vis + 6 <= inner:
+            fill = inner - vis - 5
+            return (RULE + LT + H * 3 + OFF + " " + note + " "
+                    + RULE + H * fill + RT + OFF)
+        return RULE + LT + H * inner + RT + OFF
+
     def _lines(self, st):
-        bits = [b for b in (_safe(st.get("radio", ""), 16),
-                            "%s @ %.1f MSPS" % (st.get("format", ""),
-                                                st.get("rate", 0) / 1e6)) if b]
-        name = BOLD + "airband-monitor" + OFF
-        meta = (DIM + "  \u00b7  " + ("  \u00b7  ".join(bits)) + OFF) if bits else ""
-        clock = DIM + time.strftime("%H:%M:%S") + OFF
-        left = " " + name + meta
-        pad = max(self.W - _vis(left) - _vis(clock) - 1, 1)
-        head = _fit(left + " " * pad + clock + " ", self.W)
 
         x = st.get("realtime", 0.0)
         xc = GREEN if x >= 0.95 else (YELLOW if x >= 0.5 else RED)
@@ -839,6 +922,42 @@ class Dashboard:
             ], inner_w)),
         ]
 
+        # --- what the radio is actually set to -------------------------
+        # Every one of these used to live only in the command that started the
+        # run, so a panel watched for an hour could not say what gain it was
+        # watching at. They are also what the keys move, and a control with no
+        # reading is a control you turn and hope.
+        def _onoff(on, name):
+            return (GREEN + name + OFF) if on else (DIM + name + OFF)
+
+        g = st.get("gain", float("nan"))
+        show_set = self.HEIGHT >= self.SET_ROWS
+        bw = st.get("bandwidth", float("nan"))
+        readbox += [] if not show_set else [
+            self._wide("SET"),
+            self._full(self._fields([
+                ("gain", "%s%s dB%s" % (
+                    RED if g == g and g >= 55 else
+                    (BYELLOW if g == g and g >= 45 else BCYAN),
+                    "%.0f" % g if g == g else "?", OFF)),
+                ("filter", "%s%s%s" % (BCYAN, _hz(bw), OFF)),
+                ("rate", _hz(st.get("rate", 0))),
+            ], inner_w)),
+            self._full(self._fields([
+                ("squelch", "%s%.1f dB%s" % (BYELLOW, st.get("threshold", 0.0), OFF)),
+                ("step", _hz(st.get("step", 0))),
+                ("volume", ("%s%.1fx%s" % (BGREEN, st["volume"], OFF))
+                 if st.get("volume") else DIM + "no audio" + OFF),
+            ], inner_w)),
+            self._full(" " + " ".join([
+                _onoff(st.get("capture_on"), "capture"),
+                _onoff(st.get("group_on"), "group"),
+                _onoff(st.get("audio"), "audio"),
+                _onoff(st.get("deemph"), "de-emph"),
+                _onoff(st.get("contrast_on"), "contrast"),
+            ])),
+        ]
+
         # --- the two traces -------------------------------------------
         cur = "cur %s%+.1f%s" % (snr_colour, shown, OFF)
         sigleg = "%s\u25ac%s snr \u00b7 dB   %s" % (GREEN, OFF, cur)
@@ -869,9 +988,7 @@ class Dashboard:
                  or DIM + "system default" + OFF),
                 ("preroll", "%.1f s" % st.get("preroll", 0.0)), self.W - 4)))
 
-        return [
-            head,
-        ] + readbox \
+        return readbox \
           + ([bandhdr] + bandrows + [bandaxis] if self.traces >= 1 else []) \
           + ([audiohdr] + audiorows if self.traces >= 2 else []) \
           + reclines + [
@@ -880,6 +997,3 @@ class Dashboard:
             self._statusbar("airband-monitor", _safe(st.get("keys", ""), 48)),
         ]
 
-    def log(self, text):
-        self.stream.write(text + "\n")
-        self.stream.flush()
