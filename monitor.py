@@ -461,6 +461,10 @@ def main(argv=None):
         control.on_signal(lambda: _toggle(speaker, args.record_dir))
 
     dash = dashboard.Dashboard(enabled=not (args.no_dashboard or args.quiet))
+    if not args.quiet and not args.no_dashboard and not dash.enabled and dash.why:
+        # Falling back to plain logging is reasonable; doing it without a word
+        # is not, because the panel simply appears to be broken.
+        print("no panel: %s. Logging instead." % dash.why, flush=True)
     tuned = ("%.4f MHz" % (float(chans[0]) / 1e6) if nch == 1
              else "%d channels, %.3f-%.3f MHz"
                   % (nch, float(chans[0]) / 1e6, float(chans[-1]) / 1e6))

@@ -166,7 +166,10 @@ def _axis(lo_hz, hi_hz, width, every=11):
 class Dashboard:
     """Rewrites a panel in place above a scrolling log."""
 
-    HEIGHT = 17
+    HEIGHT = 17            # the full panel; _measure may choose a smaller one
+    FULL = 17              # with both traces
+    NO_LEVEL = 15          # without the audio level trace
+    NO_TRACES = 12         # without either
     MIN_COLS = 78
     RIGHT = 40
 
@@ -178,6 +181,10 @@ class Dashboard:
         self._fails = 0
         self.last_error = None
         self._rows = self._cols = 0
+        self.why = None
+        if enabled and not self.enabled:
+            self.why = "output is not a terminal"
+        self.traces = 2
         self.W = self.MIN_COLS
         self.R = self.RIGHT
         self.L = self.W - 3 - self.R
@@ -189,11 +196,27 @@ class Dashboard:
     # -- terminal plumbing ---------------------------------------------------
 
     def _measure(self):
+        """Pick a panel that leaves at least four lines of log visible.
+
+        A panel that fills the window hides the thing it is annotating, so
+        rather than one fixed height there are three, and the traces are what
+        goes first: they are the most pleasant part and the least load-bearing.
+        """
         cols, rows = shutil.get_terminal_size((80, 24))
-        if rows < self.HEIGHT + 4 or cols < self.MIN_COLS:
-            # Too small to split without hiding what it reports. Plain logging
-            # beats a panel that covers the log.
+        if cols < self.MIN_COLS:
             self.enabled = False
+            self.why = ("the window is %d columns and the panel needs %d"
+                        % (cols, self.MIN_COLS))
+            return False
+        for height, traces in ((self.FULL, 2), (self.NO_LEVEL, 1),
+                               (self.NO_TRACES, 0)):
+            if rows >= height + 4:
+                self.HEIGHT, self.traces = height, traces
+                break
+        else:
+            self.enabled = False
+            self.why = ("the window is %d rows and the smallest panel needs %d"
+                        % (rows, self.NO_TRACES + 4))
             return False
         self._rows, self._cols = rows, cols
         self.W = max(self.MIN_COLS, min(cols, 112))
@@ -407,11 +430,8 @@ class Dashboard:
                       ("preroll/lost", "%.1fs / %d,%d"
                        % (st.get("preroll", 0.0), st.get("cap_drops", 0),
                           st.get("audio_drops", 0)))),
-            bandhdr,
-            bandrow,
-            bandaxis,
-            audiohdr,
-            audiorow,
+        ] + ([bandhdr, bandrow, bandaxis] if self.traces >= 1 else []) \
+          + ([audiohdr, audiorow] if self.traces >= 2 else []) + [
             self._wide("last detection"),
             self._full(last),
             self._bot(_safe(st.get("keys", ""), 48)),

@@ -302,6 +302,8 @@ be. A floor measured on a HackRF this way is optimistic.
 
 | Symptom | Likely cause | What to do |
 |:--|:--|:--|
+| No panel, only log lines | The window is under 78 columns or 16 rows, or the output is piped. | It says which on the first line. Widen the window; the panel drops its traces to fit a short one. |
+| Panel, but nothing audible | The player exited. | The squelch field reads `PLAYER STOPPED` with the reason beside it. Usually ffmpeg is missing: `brew install ffmpeg`. |
 | `radio produced no samples within 30 s` | `bladeRF-cli` did not start, or quit during setup | read `bladerf-cli.log` |
 | `No bladeRF device(s) available` | the device dropped off USB, or an old `bladeRF-cli` still holds it | reconnect it, and check `pgrep -fl bladeRF-cli` |
 | `source stopped producing samples` | the stream died mid-segment | nothing, the launcher starts the next segment |
