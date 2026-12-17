@@ -353,6 +353,15 @@ def find_player(out_rate, explicit=None, device=None):
 
 class Speaker:
     AGC_RANGE = 8.0            # 18 dB
+    # How fast the gain comes down, and how fast it goes back up. Down is
+    # quick so a transmission that starts loud does not spend its first
+    # syllable against the limiter. Up used to be very slow, because a gain
+    # that climbed freely would chase the noise under an open gate; now that
+    # it may only climb while the detector says the channel is live, it can
+    # afford to be four times quicker, which is worth 4 dB on a signal weak
+    # enough that the detector flickers.
+    AGC_FALL = 0.7
+    AGC_RISE = 0.2
 
     """Demodulate and play on a thread of its own.
 
@@ -470,9 +479,17 @@ class Speaker:
                     # weak signal is brought up but the floor under it is not
                     # brought up with it.
                     peak = float(np.abs(audio).max())
-                    if hold and peak > 1e-6:
+                    if peak > 1e-6:
                         want = min(0.6 / peak, self._agc_floor * self.AGC_RANGE)
-                        self._agc += (0.7 if want < self._agc else 0.05) * (want - self._agc)
+                        # The gain may always come down, and may only go up
+                        # while the detector still says the channel is live.
+                        # Freezing it outright instead cost 7 dB on a signal
+                        # marginal enough that the detector flickers, which is
+                        # exactly the signal that needed the gain.
+                        if not hold:
+                            want = min(want, self._agc)
+                        rate = self.AGC_FALL if want < self._agc else self.AGC_RISE
+                        self._agc += rate * (want - self._agc)
                         self._agc_floor = min(self._agc_floor, self._agc)
                     audio = audio * (self._agc * self.gain)
                     # The AGC still only reacts after the fact, so a limiter

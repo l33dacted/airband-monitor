@@ -82,6 +82,7 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--only` | all | watch one channel, or a few |
 | `--listen` | off | play the audio |
 | `--device` | system | audio output, from `--list-devices` |
+| `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
 | `--audio-bw` | 7000 Hz | channel width to demodulate, as a receiver counts it |
 | `--total` `--segment` | 3600 / 600 | how long to run, and how often to restart the radio |
 
@@ -97,10 +98,14 @@ Anything after `--` goes to the detector:
 | `--squelch` | 0.35 | nfm: how much hiss above the speech still counts as a signal |
 | `--deviation` | 2500 Hz | nfm: deviation of a full-scale signal |
 | `--inject` | none | add a synthetic signal, `xxx.xxx:-55:25:4`. Repeat it to prove the detector finds several at once |
+| `--runs` | beside the events | where to write the run log |
 
 ## Output
 
 - `events.jsonl` — one line a detection: channel, time, duration, dB above baseline
+- `events-runs.jsonl` — one line a run: what was watched, for how long, and how
+  much it heard. Written whether anything was heard or not, so an hour of quiet
+  and an hour that never started are not the same empty file
 - `caps/` — raw IQ around a detection, when captures are on
 - `recordings/` — what you asked it to keep
 - `analyse.py` — reads a capture back

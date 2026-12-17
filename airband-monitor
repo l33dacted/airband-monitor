@@ -36,6 +36,7 @@ CENTER=${CENTER:-}
 ONLY=""
 BW=""
 AMBW=""
+VOL=""
 DEVICE=""
 RECDIR=""
 LISTEN=0
@@ -80,6 +81,8 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
             width of the channel to demodulate, in Hz, the way a receiver
             counts it. Default 7000. Airband voice carries almost nothing above
             2 kHz of audio, so 4000 throws away hiss and not speech.
+  --volume  multiply the audio. 1 is as the automatic gain leaves it, 3 is
+            three times that. The limiter still catches the peaks.
   --device  play to this audio output; --list-devices prints the numbers
   --rec     where a recording goes when you press r (default: recordings/)
   --listen  play what is received and record nothing: silent until a channel
@@ -141,6 +144,7 @@ while (( $# )); do
     --step)    STEP=$2; shift 2 ;;
     --bandwidth) BW=$2; shift 2 ;;
     --audio-bw)  AMBW=$2; shift 2 ;;
+    --volume)    VOL=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
     --rec)     RECDIR=$2; shift 2 ;;
     --list-devices) exec python3 "$HERE/monitor.py" --list-audio-devices ;;
@@ -342,6 +346,7 @@ if (( LISTEN )); then
   (( SEGMENT_SET )) || SEGMENT=$TOTAL
   EXTRA+=(--audio --no-capture)
   [[ -n $AMBW ]] && EXTRA+=(--audio-bw "$AMBW")
+  [[ -n $VOL ]] && EXTRA+=(--audio-gain "$VOL")
   [[ -n $DEVICE ]] && EXTRA+=(--audio-device "$DEVICE")
   [[ -n $RECDIR ]] && EXTRA+=(--record-dir "$RECDIR")
   command -v ffplay >/dev/null || {

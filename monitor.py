@@ -361,6 +361,10 @@ def main(argv=None):
     aud.add_argument("--record-preroll", type=float, default=10.0, metavar="SECONDS",
                      help="audio held in memory so that starting a recording "
                           "also keeps what has just been heard")
+    p.add_argument("--runs", metavar="FILE",
+                   help="where to record one line a run: what was watched, "
+                        "for how long, and how much it heard. Defaults to "
+                        "the events file with -runs before the extension")
     p.add_argument("--inject", metavar="MHZ:dBFS:PERIOD:ON", action="append",
                    help="add a synthetic signal to test the detector, for "
                         "example xxx.xxx:-55:25:4. Repeat it to put several "
@@ -571,6 +575,7 @@ def main(argv=None):
                   % (nch, float(chans[0]) / 1e6, float(chans[-1]) / 1e6))
     state = {
         "radio": args.radio_name, "tuned": tuned, "rate": rate,
+        "mode": args.mode,
         "format": args.format, "total": args.seconds,
         "frame_ms": 1000.0 * CHUNK / rate, "threshold": args.threshold,
         "audio": bool(speaker), "max_captures": args.max_captures,
@@ -596,6 +601,10 @@ def main(argv=None):
     mv = memoryview(buf)
     src = sys.stdin.buffer if args.source == "-" else open_source(args.source)
     fo = open(args.events, "a")
+    # Beside the events, not inside them: one is a list of detections and the
+    # other a list of runs, and a reader of either should not have to filter
+    # out the other.
+    runs_path = args.runs or (os.path.splitext(args.events)[0] + "-runs.jsonl")
 
     def close_capture():
         nonlocal capturing
@@ -739,9 +748,15 @@ def main(argv=None):
                         cap_name, channel_hz=float(chans[c0]), center_hz=center,
                         sample_rate=rate, started_at=time.time(), tool="airband monitor")
                     if not args.quiet:
+                        # c0, not c: c is whatever the detection loop above
+                        # happened to leave behind, which is a different
+                        # channel from the one being captured whenever more
+                        # than one was live, and is not bound at all on a
+                        # frame where that loop did not run.
                         print(dashboard.line("capture", "started  %.4f MHz "
                                              "at t=%.1f s"
-                                             % (chans[c] / 1e6, t_now)),
+                                             % (float(chans[c0]) / 1e6,
+                                                frame * CHUNK / rate)),
                               flush=True)
 
                 for c in hot:
@@ -874,6 +889,33 @@ def main(argv=None):
                                 frame * CHUNK / rate,
                                 frame * CHUNK / rate / max(elapsed, 1e-9),
                                 impulses, clipped)), flush=True)
+
+        # A run that found nothing used to leave no trace at all, which is the
+        # one case where the trace matters most: an hour of quiet and an hour
+        # that never started look the same afterwards. One line a run says
+        # what was watched, for how long, and that nothing was heard.
+        try:
+            with open(runs_path, "a") as rf:
+                rf.write(json.dumps({
+                    "started": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                             time.localtime(wall0)),
+                    "seconds": round(frame * CHUNK / rate, 1),
+                    "mode": args.mode,
+                    "low_mhz": round(args.low / 1e6, 4),
+                    "high_mhz": round(args.high / 1e6, 4),
+                    "step_khz": round(args.step / 1e3, 3),
+                    "channels": int(nch),
+                    "centre_mhz": round(center / 1e6, 4),
+                    "rate_msps": round(rate / 1e6, 3),
+                    "threshold_db": args.threshold,
+                    "events": len(events),
+                    "impulse": impulses,
+                    "clipped": clipped,
+                    "realtime": round(frame * CHUNK / rate / max(elapsed, 1e-9), 3),
+                }) + "\n")
+        except OSError as exc:
+            print(dashboard.line("warn", "could not write the run log: %s" % exc),
+                  flush=True)
     return 0
 
 
