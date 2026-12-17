@@ -162,7 +162,23 @@ quiet rather than the tool being broken.
 ### Recording a transmission you are listening to
 
 Press `r`. Press it again to stop. The file goes to `recordings/`, or wherever
-`--rec DIR` says, named by the time it started.
+`--rec DIR` says:
+
+```
+rec-126.5000MHz-20261217-13-38-17-704.wav
+    |           |        |  |  |  |
+    |           |        |  |  |  milliseconds
+    |           |        h  m  s
+    |           date
+    the channel, as tuned
+```
+
+The time is **when the first sample in the file was received**, not when the key
+was pressed; the two differ by the whole preroll. That is what makes a recording
+line up with `events.jsonl` without having to remember to subtract ten seconds.
+Checked against a real run: the file above begins at 13:38:17.704 and its second
+burst starts 12.0 s in, at 13:38:29.70, where the event log has that transmission
+running from 13:38:29.73.
 
 The recording begins **10 seconds before the key**, because by the time you
 have decided a transmission is worth keeping it is half over. That much audio

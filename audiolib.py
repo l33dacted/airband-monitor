@@ -352,8 +352,12 @@ class Speaker:
 
     def __init__(self, offset_hz, in_rate, out_rate=16000, hang_s=0.8,
                  gain=1.0, cmd=None, depth=6, wav_path=None, device=None,
-                 preroll_s=10.0):
+                 preroll_s=10.0, center_hz=0.0):
         self.demod = ChannelDemod(offset_hz, in_rate, out_rate)
+        # Only the offset from the tuned centre is needed to demodulate, but a
+        # recording has to be filed under the frequency a person would look it
+        # up by, so the centre is kept to turn one into the other.
+        self.center_hz = float(center_hz)
         self.gate = Gate(out_rate, hang_s)
         self.out_rate = out_rate
         self.gain = gain
@@ -488,8 +492,18 @@ class Speaker:
         if self._rec is not None:
             return
         os.makedirs(directory, exist_ok=True)
-        path = os.path.join(directory,
-                            time.strftime("rec-%Y%m%d-%H%M%S.wav", time.localtime()))
+        # The time the first sample in the file was received, not the time the
+        # key was pressed. They differ by the whole preroll, and the name has
+        # to agree with the audio so that a recording can be lined up against
+        # events.jsonl without anyone remembering to subtract ten seconds.
+        held = self._preroll_held / 2.0 / self.out_rate
+        start = time.time() - held
+        # The frequency as it is at the moment recording starts: following the
+        # band, the channel can change between one recording and the next.
+        path = os.path.join(directory, "rec-%s-%s-%03d.wav" % (
+            self.frequency_label,
+            time.strftime("%Y%m%d-%H-%M-%S", time.localtime(start)),
+            int((start % 1.0) * 1000)))
         self._rec = Wav(path, self.out_rate)
         self.rec_samples = 0
         for blk in self._preroll:
@@ -521,6 +535,18 @@ class Speaker:
             return False
         self.record(directory)
         return True
+
+    @property
+    def frequency_hz(self):
+        return self.center_hz + self.demod.offset_hz
+
+    @property
+    def frequency_label(self):
+        """The tuned channel as a filename fragment, e.g. 126.5000MHz."""
+        hz = self.frequency_hz
+        if hz <= 0:
+            return "unknown"
+        return "%.4fMHz" % (hz / 1e6)
 
     @property
     def preroll_seconds(self):

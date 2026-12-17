@@ -435,7 +435,8 @@ def main(argv=None):
                 float(chans[sel]) - center, rate, args.audio_rate,
                 hang_s=args.audio_hang, gain=args.audio_gain,
                 cmd=args.audio_cmd, wav_path=args.audio_wav,
-                device=args.audio_device, preroll_s=args.record_preroll)
+                device=args.audio_device, preroll_s=args.record_preroll,
+                center_hz=center)
         except ValueError as exc:
             raise SystemExit("--audio-rate %d: %s" % (args.audio_rate, exc))
         if not args.quiet:
