@@ -1,0 +1,514 @@
+"""Live audio for the monitor: one channel demodulated as the stream arrives.
+
+The monitor reads the whole band, so hearing a channel means pulling it out of
+a 20 MHz stream in real time. That is done the way a radio does it, and in the
+same order: mix the channel to zero, decimate to an audio rate, detect the AM
+envelope, then gate the result.
+
+The gate is the point. A receiver left open on a quiet channel plays nothing
+but noise, and a channel is quiet almost all the time. The detector already
+decides when a channel is transmitting, so the gate is driven from that rather
+than from a second threshold of its own: the audio opens on the same evidence
+that writes an event, and closes a moment after it goes.
+
+Two things have to survive a frame boundary or the audio clicks at 9.5 Hz:
+the mixer's phase, which is carried as a running sample count, and the first
+filter's memory, which is carried as a tail of input samples prepended to the
+next block.
+
+The mix is folded into the first filter's taps rather than applied to the
+samples. Mixing 2.1 million samples a frame means building the same number of
+complex exponentials, which measured 25 ms, more than the filtering it feeds;
+modulating the thousand taps instead costs nothing, and leaves the channel at a
+known offset in the intermediate band which one short exponential undoes after
+the decimation has thrown away 99.2 percent of the samples.
+"""
+from __future__ import annotations
+
+import collections
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import threading
+import time
+
+import numpy as np
+from scipy.signal import firwin, lfilter, upfirdn
+
+
+def _factor_pair(total):
+    """Split a decimation into (coarse, fine), coarse as large as is tidy.
+
+    Decimating 20 MHz to 16 kHz in one 1250-tap-per-output step costs more than
+    doing it in two, because the first step throws most of the samples away
+    before the expensive narrow filter ever sees them.
+    """
+    best = None
+    for fine in range(2, 41):
+        if total % fine:
+            continue
+        coarse = total // fine
+        if coarse < 2:
+            continue
+        if best is None or abs(fine - 10) < abs(best[1] - 10):
+            best = (coarse, fine)
+    if best is None:
+        return total, 1
+    return best
+
+
+class ChannelDemod:
+    """AM demodulation of one channel, fed block by block.
+
+    in_rate must be an integer multiple of out_rate. Feeding is stateful: the
+    blocks must arrive in order and none may be skipped, or the mixer phase and
+    the filter memory no longer match the samples.
+    """
+
+    def __init__(self, offset_hz, in_rate, out_rate=16000, passband=3500.0):
+        total = int(round(in_rate / out_rate))
+        if total * out_rate != int(in_rate):
+            raise ValueError("%g Hz is not an integer multiple of %g Hz"
+                             % (in_rate, out_rate))
+        self.in_rate = int(in_rate)
+        self.out_rate = int(out_rate)
+        self.coarse, self.fine = _factor_pair(total)
+        self.mid_rate = self.in_rate / self.coarse
+
+        # Both filters are one tap longer than a multiple of the rate they
+        # decimate by. That is what keeps consecutive blocks on the same
+        # decimation grid: with any other length the grid walks a sample per
+        # block, and the phase correction below, which counts output samples,
+        # slowly stops describing the samples it is applied to.
+        self._lead = 8
+        self._proto = firwin(self._lead * self.coarse + 1,
+                             0.8 / self.coarse).astype(np.float32)
+        # Fine stage: the channel itself. 3.5 kHz matches the half bandwidth the
+        # detector integrates, so what is heard is what was measured.
+        self.h2 = firwin(16 * self.fine + 1,
+                         passband / (self.mid_rate / 2)).astype(np.float64)
+        self.set_offset(offset_hz)
+
+    def set_offset(self, offset_hz):
+        """Point the demodulator at another channel, dropping filter memory."""
+        self.offset_hz = float(offset_hz)
+        # Modulating the prototype up to the channel turns it into a bandpass
+        # that selects the channel where it sits, so the samples themselves are
+        # never mixed.
+        n = np.arange(len(self._proto))
+        self.h1 = (self._proto
+                   * np.exp(2j * np.pi * (self.offset_hz / self.in_rate) * n)
+                   ).astype(np.complex64)
+        # What the decimation leaves of the offset, folded into the
+        # intermediate band and wrapped to the half rate either side.
+        res = self.offset_hz % self.mid_rate
+        if res > self.mid_rate / 2:
+            res -= self.mid_rate
+        self.residual_hz = res
+        self._buf = np.zeros(0, dtype=np.complex64)
+        self._m = 0                                    # coarse outputs emitted
+        self._n2 = 0                                   # fine inputs consumed
+        self._zi2 = np.zeros(len(self.h2) - 1, dtype=np.complex128)
+
+    def feed(self, iq):
+        """One block of interleaved int16 IQ in, float32 audio out.
+
+        Blocks must arrive in order with none skipped. What is returned is the
+        audio that this block completed, which is not exactly its own length.
+        """
+        x = iq[0::2].astype(np.float32) + 1j * iq[1::2].astype(np.float32)
+        buf = np.concatenate([self._buf, x]) if len(self._buf) else x
+
+        D, lead = self.coarse, self._lead
+        m_last = (len(buf) - 1) // D
+        nvalid = m_last - lead + 1
+        if nvalid <= 0:
+            self._buf = buf
+            return np.zeros(0, dtype=np.float32)
+        y = upfirdn(self.h1, buf, 1, D)[lead:m_last + 1]
+        # Keep the history the next block's first output needs, and whatever
+        # samples did not reach a grid point this time.
+        self._buf = buf[max(D * (m_last + 1) - lead * D, 0):].copy()
+
+        m = np.arange(self._m, self._m + nvalid, dtype=np.float64)
+        self._m += nvalid
+        y = y * np.exp(-2j * np.pi * (self.residual_hz / self.mid_rate) * m
+                       ).astype(np.complex64)
+
+        if self.fine > 1:
+            # Carried filter state rather than a per-block overlap: this stage
+            # is short enough for a direct form, and state is exact where an
+            # overlap only hides the transient.
+            y, self._zi2 = lfilter(self.h2, [1.0], y, zi=self._zi2)
+            first = (-self._n2) % self.fine
+            self._n2 += len(y)
+            y = y[first::self.fine]
+        # AM: the envelope is the magnitude, so a residual carrier offset of a
+        # few hundred Hz does not matter and no carrier recovery is needed.
+        return np.abs(y).astype(np.float32)
+
+
+class Gate:
+    """Squelch. Opens when told, closes after a hang, fades at both edges.
+
+    The fade is 5 ms. Cutting the envelope dead produces a click that is louder
+    than the speech it introduces, which on a channel that opens and shuts all
+    day is the thing you end up hearing.
+    """
+
+    def __init__(self, out_rate, hang_s=0.8, fade_s=0.005):
+        self.hang = int(hang_s * out_rate)
+        self.fade = max(int(fade_s * out_rate), 1)
+        self._left = 0
+        self._gain = 0.0
+
+    def hold(self):
+        self._left = self.hang
+
+    def apply(self, audio):
+        n = len(audio)
+        want = 1.0 if self._left > 0 else 0.0
+        self._left = max(self._left - n, 0)
+        step = 1.0 / self.fade
+        if self._gain == want:
+            if self._gain == 0.0:
+                return np.zeros(n, dtype=np.float32)
+            return audio
+        ramp = np.clip(self._gain + np.arange(1, n + 1) * (step if want else -step),
+                       0.0, 1.0).astype(np.float32)
+        self._gain = float(ramp[-1])
+        return audio * ramp
+
+    @property
+    def open(self):
+        return self._left > 0 or self._gain > 0.0
+
+
+class Wav:
+    """A wav that several runs can add to.
+
+    The launcher cuts a long run into segments and starts the monitor afresh
+    for each, so a recording opened for writing is truncated every ten
+    minutes and only the last segment survives. This appends instead: it
+    checks that an existing file has the same format, finds its data chunk,
+    and rewrites the two lengths on the way out.
+    """
+
+    def __init__(self, path, rate):
+        self.rate = rate
+        self._fh = None
+        self._data = 44
+        if os.path.exists(path):
+            off = self._match(path, rate)
+            if off is not None:
+                self._fh = open(path, "r+b")
+                self._fh.seek(0, os.SEEK_END)
+                self._data = off
+        if self._fh is None:
+            self._fh = open(path, "wb")
+            self._fh.write(
+                b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt "
+                + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+                + b"data" + struct.pack("<I", 0))
+            self._data = 44
+
+    @staticmethod
+    def _match(path, rate):
+        """Offset of the data chunk's first byte, if the file fits; else None."""
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(12)
+                if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                    return None
+                pos, fmt_ok = 12, False
+                while True:
+                    fh.seek(pos)
+                    hdr = fh.read(8)
+                    if len(hdr) < 8:
+                        return None
+                    cid, size = hdr[:4], struct.unpack("<I", hdr[4:])[0]
+                    if cid == b"fmt ":
+                        f = struct.unpack("<HHIIHH", fh.read(16))
+                        fmt_ok = (f[0] == 1 and f[1] == 1 and f[2] == rate and f[5] == 16)
+                    elif cid == b"data":
+                        return pos + 8 if fmt_ok else None
+                    pos += 8 + size + (size & 1)
+        except (OSError, struct.error):
+            return None
+
+    def write(self, pcm_bytes):
+        self._fh.write(pcm_bytes)
+
+    def close(self):
+        try:
+            size = self._fh.tell()
+            self._fh.seek(4)
+            self._fh.write(struct.pack("<I", max(size - 8, 0)))
+            self._fh.seek(self._data - 4)
+            self._fh.write(struct.pack("<I", max(size - self._data, 0)))
+        except OSError:
+            pass
+        finally:
+            self._fh.close()
+
+
+def output_devices():
+    """(index, name) for every CoreAudio device ffmpeg will play to.
+
+    ffmpeg prints the list while opening an output, so a tenth of a second of
+    silence is pushed at it and the log is read back. Inputs are listed too and
+    are kept: the index space is shared, and an index that is not an output
+    fails loudly rather than silently playing nowhere.
+    """
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return []
+    try:
+        out = subprocess.run([ff, "-hide_banner", "-f", "lavfi", "-i", "sine=d=0.1",
+                       "-f", "audiotoolbox", "-list_devices", "true", "-"],
+                      capture_output=True, text=True, timeout=20).stderr
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        m = re.search(r"\[(\d+)\]\s+(.*?)\s*$", line)
+        if m and "AudioToolbox" in line:
+            found.append((int(m.group(1)), m.group(2)))
+    return found
+
+
+def find_player(out_rate, explicit=None, device=None):
+    """A command that plays raw mono s16 on stdin, or None.
+
+    ffplay is the default because it is the shortest path to the speakers, but
+    it offers no way to choose between them. Naming a device switches to
+    ffmpeg, whose audiotoolbox output takes an index.
+    """
+    if explicit:
+        return explicit.split()
+    if device is not None:
+        ff = shutil.which("ffmpeg")
+        if ff:
+            return [ff, "-hide_banner", "-loglevel", "error",
+                    "-f", "s16le", "-ar", str(out_rate), "-ch_layout", "mono",
+                    "-i", "-", "-f", "audiotoolbox",
+                    "-audio_device_index", str(device), "-"]
+        return None
+    ff = shutil.which("ffplay")
+    if ff:
+        return [ff, "-f", "s16le", "-ar", str(out_rate), "-ch_layout", "mono",
+                "-nodisp", "-autoexit", "-loglevel", "quiet", "-i", "-"]
+    return None
+
+
+class Speaker:
+    """Demodulate and play on a thread of its own.
+
+    The read loop must never wait on audio. Blocks go to a short queue and a
+    full queue drops the oldest, because audio that arrives late is worse than
+    audio that is missing: the stream would drift further behind every frame it
+    waited, and the monitor would stop watching the band to play sound.
+    """
+
+    def __init__(self, offset_hz, in_rate, out_rate=16000, hang_s=0.8,
+                 gain=1.0, cmd=None, depth=6, wav_path=None, device=None,
+                 preroll_s=10.0):
+        self.demod = ChannelDemod(offset_hz, in_rate, out_rate)
+        self.gate = Gate(out_rate, hang_s)
+        self.out_rate = out_rate
+        self.gain = gain
+        self.dropped = 0
+        self.failed = None
+        self.device = device
+        # Recording on demand, with what has already been heard. By the time
+        # anyone decides a transmission is worth keeping it is half over, so
+        # the audio that got through the gate is held in memory and written
+        # out ahead of the rest when recording starts.
+        self.recording = False
+        self.rec_path = None
+        self.rec_samples = 0
+        # One level per block for the panel's trace. Taken before the AGC,
+        # which would otherwise flatten the very dynamics being drawn, and
+        # kept relative to the loudest block of the run so the scale does not
+        # depend on the gain the radio happens to be set to.
+        self.levels = collections.deque(maxlen=600)
+        self.level_peak = 1e-9
+        self._preroll = collections.deque()
+        self._preroll_max = int(preroll_s * out_rate) * 2      # bytes
+        self._preroll_held = 0
+        self._rec = None
+        self._ctl = queue.Queue()
+        self._agc = 1.0
+        self._q = queue.Queue(maxsize=depth)
+        self._proc = None
+        self._wav = None
+        argv = find_player(out_rate, cmd, device)
+        if argv is None:
+            raise SystemExit(
+                "no audio player found. Install ffmpeg (brew install ffmpeg) or "
+                "pass --audio-cmd with a command that reads raw mono s16 at %d Hz "
+                "on stdin." % out_rate)
+        self._argv = argv
+        self._wav_path = wav_path
+        self._t = threading.Thread(target=self._run, name="audio", daemon=True)
+        self._t.start()
+
+    def _run(self):
+        try:
+            self._proc = subprocess.Popen(
+                self._argv, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self._wav_path:
+                self._wav = Wav(self._wav_path, self.out_rate)
+            while True:
+                while True:
+                    try:
+                        cmd, arg = self._ctl.get_nowait()
+                    except queue.Empty:
+                        break
+                    if cmd == "rec":
+                        self._start_rec(arg)
+                    elif cmd == "stop":
+                        self._stop_rec()
+                item = self._q.get()
+                if item is None:
+                    break
+                block, hold, offset = item
+                if offset is not None:
+                    self.demod.set_offset(offset)
+                env = self.demod.feed(np.frombuffer(block, dtype="<i2"))
+                # Remove the carrier, which is the envelope's mean, and leave
+                # only the modulation.
+                env = env - env.mean()
+                if hold:
+                    self.gate.hold()
+                open_now = self.gate.open
+                audio = self.gate.apply(env)
+                rms = float(np.sqrt(np.mean(audio * audio))) if open_now else 0.0
+                if rms > self.level_peak:
+                    self.level_peak = rms
+                self.levels.append(rms)
+                if open_now:
+                    # AGC on the open gate only, so the level between stations
+                    # evens out without the noise floor being pumped up to meet
+                    # it. Fast down, slow up: a transmission that starts loud
+                    # must not spend its first syllable clipping, and one that
+                    # pauses must not have the gain crawl up into the silence.
+                    peak = float(np.abs(audio).max())
+                    if peak > 1e-6:
+                        want = 0.6 / peak
+                        self._agc += (0.7 if want < self._agc else 0.05) * (want - self._agc)
+                    audio = audio * (self._agc * self.gain)
+                    # The AGC still only reacts after the fact, so a limiter
+                    # takes the first block of a burst rather than the clipper.
+                    top = float(np.abs(audio).max())
+                    if top > 0.95:
+                        audio = audio * (0.95 / top)
+                pcm = np.clip(audio * 32767.0, -32767, 32767).astype("<i2")
+                # The player is fed every block, silence included. It paces
+                # itself by the sample rate, so a stream that stops whenever
+                # the squelch shuts arrives late by the whole of the silence
+                # and the lag never comes back.
+                if self._proc.stdin:
+                    self._proc.stdin.write(pcm.tobytes())
+                # The wav keeps only what was audible; events.jsonl carries the
+                # timing, and an hour of recorded silence is 115 MB.
+                raw = pcm.tobytes()
+                if open_now and self._wav:
+                    # The unattended wav keeps transmissions only: it runs for
+                    # hours and the silence between them is not worth the disk.
+                    self._wav.write(raw)
+                # A recording started by hand is what was actually heard, gaps
+                # and all, so that its length means something and nothing in
+                # the middle of a transmission can be quietly missing.
+                if self._rec is not None:
+                    self._rec.write(raw)
+                    self.rec_samples += len(pcm)
+                else:
+                    self._preroll.append(raw)
+                    self._preroll_held += len(raw)
+                    while self._preroll_held > self._preroll_max and self._preroll:
+                        self._preroll_held -= len(self._preroll.popleft())
+        except (OSError, ValueError, BrokenPipeError) as exc:
+            self.failed = str(exc)
+        finally:
+            self._stop_rec()
+            if self._wav:
+                try:
+                    self._wav.close()
+                except Exception:
+                    pass
+            if self._proc and self._proc.stdin:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
+
+    def _start_rec(self, directory):
+        if self._rec is not None:
+            return
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory,
+                            time.strftime("rec-%Y%m%d-%H%M%S.wav", time.localtime()))
+        self._rec = Wav(path, self.out_rate)
+        self.rec_samples = 0
+        for blk in self._preroll:
+            self._rec.write(blk)
+            self.rec_samples += len(blk) // 2
+        self._preroll.clear()
+        self._preroll_held = 0
+        self.rec_path = path
+        self.recording = True
+
+    def _stop_rec(self):
+        if self._rec is None:
+            return
+        self._rec.close()
+        self._rec = None
+        self.recording = False
+
+    def record(self, directory):
+        """Start recording, from the audio already held. Safe from any thread."""
+        self._ctl.put(("rec", directory))
+
+    def record_stop(self):
+        self._ctl.put(("stop", None))
+
+    def record_toggle(self, directory):
+        """Returns what the state is about to become."""
+        if self.recording:
+            self.record_stop()
+            return False
+        self.record(directory)
+        return True
+
+    @property
+    def preroll_seconds(self):
+        return self._preroll_held / 2.0 / self.out_rate
+
+    def send(self, block, hold, offset=None):
+        """Queue a block. Drops the oldest rather than blocking the read loop."""
+        try:
+            self._q.put_nowait((block, hold, offset))
+        except queue.Full:
+            self.dropped += 1
+            try:
+                self._q.get_nowait()
+                self._q.put_nowait((block, hold, offset))
+            except (queue.Empty, queue.Full):
+                pass
+
+    def stop(self):
+        try:
+            self._q.put(None, timeout=2.0)
+        except queue.Full:
+            pass
+        self._t.join(timeout=5.0)
+        if self._proc:
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()

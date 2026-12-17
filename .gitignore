@@ -2,6 +2,7 @@
 # timestamps in them describe what is receivable at your location.
 caps/
 caps_done/
+recordings/
 *.cs16
 *.wav
 *.jsonl

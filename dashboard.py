@@ -1,0 +1,415 @@
+"""A fixed panel at the top of the terminal, with the log scrolling below it.
+
+A run prints a line whenever something happens, which is the right record to
+keep and the wrong thing to watch: the state you want while listening is not
+in any one line but spread over the last twenty, and by the time a long run has
+scrolled you cannot see whether the squelch is open, whether the radio is
+keeping up, or how loud the channel is.
+
+So the state goes in a panel that is rewritten in place, and the log keeps
+scrolling underneath it. This is done with the terminal's own scrolling region:
+rows 1..h are left alone and everything else scrolls, so an ordinary print
+lands below the panel without the panel having to redraw.
+
+Nothing here is required. Without a terminal, in a window too short to split,
+or with --no-dashboard, every call is a no-op and the log is all there is,
+which is what a pipe or a log file wants anyway.
+"""
+from __future__ import annotations
+
+import math
+import re
+import shutil
+import sys
+import time
+
+CSI = "\033["
+OFF, DIM, BOLD = CSI + "0m", CSI + "2m", CSI + "1m"
+GREEN, YELLOW, RED, CYAN, WHITE = (CSI + c + "m" for c in
+                                   ("32", "33", "31", "36", "37"))
+ANSI = re.compile(r"\033\[[0-9;?]*[a-zA-Z]")
+BLOCKS = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+
+TL, TR, BL, BR = "┌", "┐", "└", "┘"
+H, V = "─", "│"
+LT, RT, TT, BT, X = "├", "┤", "┬", "┴", "┼"
+
+
+_KEEP = set(BLOCKS) | set("\u250c\u2510\u2514\u2518\u2500\u2502\u251c\u2524\u252c\u2534\u253c")
+
+
+def _safe(s, limit=64):
+    """Text from outside, made fit to put in a cell.
+
+    A panel laid out by counting characters is broken by any character that is
+    not one column wide, and the strings that come from elsewhere are exactly
+    the ones that might be: an audio device named by its maker, a path the
+    user chose. Anything outside printable ASCII and the drawing characters is
+    replaced rather than measured.
+    """
+    s = str(s)
+    out = []
+    for c in s[:limit]:
+        if c in _KEEP or (32 <= ord(c) < 127):
+            out.append(c)
+        else:
+            out.append("?")
+    return "".join(out)
+
+
+def _vis(s):
+    """Length on screen, which is not len() once there are colours in it."""
+    return len(ANSI.sub("", s))
+
+
+def _fit(s, n):
+    """Pad or cut to n visible columns, keeping the colours intact."""
+    v = _vis(s)
+    if v <= n:
+        return s + " " * (n - v)
+    # Cutting has to walk the string, because a slice can land inside an
+    # escape and emit half a sequence.
+    out, seen = [], 0
+    i = 0
+    while i < len(s) and seen < n:
+        m = ANSI.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        out.append(s[i])
+        seen += 1
+        i += 1
+    return "".join(out) + OFF
+
+
+def _field(label, value, width, lw=13):
+    return _fit("%s%s%s : %s" % (DIM, label.rjust(lw), OFF, value), width)
+
+
+def _hms(seconds):
+    seconds = int(max(seconds, 0))
+    return "%02d:%02d:%02d" % (seconds // 3600, seconds % 3600 // 60, seconds % 60)
+
+
+def _ms(seconds):
+    return "%02d:%04.1f" % (int(seconds) // 60, seconds % 60)
+
+
+def _bar(frac, width):
+    frac = 0.0 if frac != frac else max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    return "#" * n + "." * (width - n)
+
+
+def _spark(values, width, lo, hi, colour=None, mark=None):
+    """One row of block characters, each column the largest value under it.
+
+    The largest rather than the mean: a single channel carrying a signal is one
+    column in eighty, and averaging it with its neighbours is exactly how it
+    would stop being visible.
+    """
+    if not len(values) or width <= 0:
+        return " " * max(width, 0)
+    out = []
+    n = len(values)
+    span = max(hi - lo, 1e-9)
+    for i in range(width):
+        a = i * n // width
+        b = max((i + 1) * n // width, a + 1)
+        # max() over a slice holding a NaN returns whichever it met first, so
+        # they are dropped rather than compared.
+        chunk = [x for x in values[a:b] if x == x]
+        v = max(chunk) if chunk else lo
+        k = int(round((v - lo) / span * (len(BLOCKS) - 1)))
+        k = max(0, min(len(BLOCKS) - 1, k))
+        ch = BLOCKS[k]
+        if colour and mark is not None and v >= mark:
+            out.append(colour + ch + OFF)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _time_axis(span_s, width, every=13):
+    """A tick row counting back from now, in seconds."""
+    row = [" "] * width
+    if width <= 0 or span_s <= 0:
+        return "".join(row)
+    # Short spans put several ticks on the same second, which reads as a
+    # stutter. Spread them until each one is a different number.
+    while every < width and span_s * every / max(width - 1, 1) < 1.0:
+        every *= 2
+    for i in range(0, width, every):
+        back = span_s * (width - 1 - i) / max(width - 1, 1)
+        lab = "\u2514-%ds" % round(back) if back else "\u2514now"
+        for j, c in enumerate(lab):
+            if i + j < width:
+                row[i + j] = c
+    return "".join(row)
+
+
+def _axis(lo_hz, hi_hz, width, every=11):
+    """A tick row under the spectrum, labelled in MHz."""
+    row = [" "] * width
+    if hi_hz <= lo_hz or width <= 0:
+        return "".join(row)
+    for i in range(0, width, every):
+        f = lo_hz + (hi_hz - lo_hz) * i / max(width - 1, 1)
+        lab = "\u2514%d" % round(f / 1e6)
+        for j, c in enumerate(lab):
+            if i + j < width:
+                row[i + j] = c
+    return "".join(row)
+
+
+class Dashboard:
+    """Rewrites a panel in place above a scrolling log."""
+
+    HEIGHT = 17
+    MIN_COLS = 78
+    RIGHT = 40
+
+    def __init__(self, enabled=True, stream=None, min_interval=0.1):
+        self.stream = stream or sys.stdout
+        self.enabled = bool(enabled) and self.stream.isatty()
+        self.min_interval = min_interval
+        self._last = 0.0
+        self._fails = 0
+        self.last_error = None
+        self._rows = self._cols = 0
+        self.W = self.MIN_COLS
+        self.R = self.RIGHT
+        self.L = self.W - 3 - self.R
+        if self.enabled:
+            self._measure()
+        if self.enabled:
+            self._install()
+
+    # -- terminal plumbing ---------------------------------------------------
+
+    def _measure(self):
+        cols, rows = shutil.get_terminal_size((80, 24))
+        if rows < self.HEIGHT + 4 or cols < self.MIN_COLS:
+            # Too small to split without hiding what it reports. Plain logging
+            # beats a panel that covers the log.
+            self.enabled = False
+            return False
+        self._rows, self._cols = rows, cols
+        self.W = max(self.MIN_COLS, min(cols, 112))
+        self.R = self.RIGHT
+        self.L = self.W - 3 - self.R
+        return True
+
+    def _install(self):
+        w = self.stream.write
+        w("\n" * self.HEIGHT)
+        w(CSI + "%d;%dr" % (self.HEIGHT + 1, self._rows))
+        w(CSI + "%d;1H" % self._rows)
+        w(CSI + "?25l")
+        self.stream.flush()
+
+    def close(self):
+        if not self.enabled:
+            return
+        self.enabled = False
+        w = self.stream.write
+        w(CSI + "r")
+        w(CSI + "?25h")
+        w(CSI + "%d;1H" % self._rows)
+        w("\n")
+        self.stream.flush()
+
+    # -- box pieces ----------------------------------------------------------
+
+    def _top(self, left, right):
+        return (TL + self._cap(left, self.L) + TT
+                + self._cap(right, self.R) + TR)
+
+    def _mid(self, left, right):
+        return (LT + self._cap(left, self.L) + (X if right else BT)
+                + self._cap(right, self.R) + RT)
+
+    def _joinwide(self, title, note=""):
+        """A full-width header that closes the two columns above it."""
+        left = self._cap(title, self.L, "")
+        return LT + left + BT + self._cap("", self.R, note) + RT
+
+    def _wide(self, title, note=""):
+        return LT + self._cap(title, self.W - 2, note) + RT
+
+    def _bot(self, note=""):
+        inner = self.W - 2
+        if note and len(note) + 6 <= inner:
+            # 1 corner + fill + space + note + space + 3 rule + 1 corner
+            fill = inner - len(note) - 5
+            return BL + H * fill + " " + note + " " + H * 3 + BR
+        return BL + H * inner + BR
+
+    @staticmethod
+    def _cap(title, width, note=""):
+        """A section rule exactly `width` columns wide.
+
+        Exactly is the whole point. A rule one column over wraps, and every row
+        below it is then drawn one column across, which is how the panel comes
+        apart. So the note is dropped before the title is cut, and the result is
+        sliced to length whatever happened.
+        """
+        if width <= 0:
+            return ""
+        if not title and not note:
+            return H * width
+        left = (H + " %s " % title) if title else H
+        right = (" %s " % note + H) if note else ""
+        if len(left) + len(right) > width:
+            right = ""
+            if len(left) > width:
+                left = left[:width]
+        fill = max(width - len(left) - len(right), 0)
+        return (left + H * fill + right)[:width]
+
+    def _row(self, left, right):
+        return V + _field(*left, width=self.L) + V + _field(*right, width=self.R) + V
+
+    def _full(self, text):
+        return V + _fit(" " + text, self.W - 2) + V
+
+    # -- drawing -------------------------------------------------------------
+
+    def draw(self, st, force=False):
+        """Redraw, and never raise: a panel is not worth a run.
+
+        Two failures in a row turn it off for good and leave the log, which
+        carries everything the panel was showing anyway.
+        """
+        if not self.enabled:
+            return
+        try:
+            self._draw(st, force)
+            self._fails = 0
+        except Exception as exc:                      # noqa: BLE001
+            self._fails = getattr(self, "_fails", 0) + 1
+            if self._fails >= 2:
+                self.last_error = "%s: %s" % (type(exc).__name__, exc)
+                self.close()
+
+    def _draw(self, st, force=False):
+        now = time.time()
+        if not force and now - self._last < self.min_interval:
+            return
+        self._last = now
+        cols, rows = shutil.get_terminal_size((80, 24))
+        if (rows, cols) != (self._rows, self._cols):
+            if not self._measure():
+                self.close()
+                return
+            self.stream.write(CSI + "%d;%dr" % (self.HEIGHT + 1, self._rows))
+        w = self.stream.write
+        w("\0337")
+        for i, line in enumerate(self._lines(st)[:self.HEIGHT]):
+            w(CSI + "%d;1H" % (i + 1) + CSI + "2K" + line)
+        w("\0338")
+        self.stream.flush()
+
+    def _lines(self, st):
+        bits = [b for b in (_safe(st.get("radio", ""), 16),
+                            "%s @ %.1f MSPS" % (st.get("format", ""),
+                                                st.get("rate", 0) / 1e6)) if b]
+        sep = " %s::%s " % (DIM, OFF)
+        title = "airband-monitor" + (sep + sep.join(bits) if bits else "")
+        head = " " * max((self.W - _vis(title)) // 2, 0) + BOLD + title + OFF
+
+        x = st.get("realtime", 0.0)
+        xc = GREEN if x >= 0.95 else (YELLOW if x >= 0.5 else RED)
+        clipped = st.get("clipped", 0)
+        cc = RED if clipped else OFF
+        thr = st.get("threshold", 3.0)
+
+        if not st.get("audio"):
+            squelch = DIM + "off" + OFF
+        elif st.get("open"):
+            squelch = BOLD + GREEN + "OPEN" + OFF + "   " + st.get("listening", "")
+        else:
+            squelch = DIM + "shut   " + st.get("listening", "") + OFF
+
+        snr = st.get("snr", float("nan"))
+        shown = 0.0 if snr != snr else snr
+        bc = GREEN if shown >= thr else DIM
+        bars = max(self.L - 17 - 11, 8)
+        level = "%s[%s]%s %+5.1f dB" % (bc, _bar(shown / 25.0, bars), OFF, shown)
+
+        if st.get("recording"):
+            rstate = BOLD + RED + "REC " + _ms(st.get("rec_seconds", 0)) + OFF
+            rfile = _safe(st.get("rec_name", ""), 40)
+        else:
+            rstate = DIM + "idle" + OFF
+            rfile = DIM + "-" + OFF
+
+        inner = self.W - 3
+        lo, hi = st.get("band", (0, 0))
+        spec = st.get("spectrum")
+        hist = st.get("snr_hist")
+        # Which panel is decided by how many channels are watched, not by
+        # whether any measurement has arrived: before the baseline fills there
+        # is no spectrum yet, and switching panels when it appears would label
+        # a whole band as one channel for the first few seconds.
+        if st.get("nch", 0) > 1:
+            spec = spec if spec is not None else []
+            bandhdr = self._joinwide("band  %.3f - %.3f MHz" % (lo / 1e6, hi / 1e6),
+                                     "0 .. 25 dB over baseline")
+            bandrow = self._full(_spark(spec, inner, 0.0, 25.0, GREEN, thr)
+                                 if len(spec) else DIM + "building baseline" + OFF)
+            bandaxis = self._full(DIM + _axis(lo, hi, inner) + OFF)
+        else:
+            span = st.get("hist_seconds", 0.0)
+            bandhdr = self._joinwide("signal  %s" % _safe(st.get("tuned", ""), 32),
+                                     "last %.0f s, 0 .. 25 dB" % span)
+            bandrow = self._full(_spark(list(hist or []), inner, 0.0, 25.0, GREEN, thr))
+            bandaxis = self._full(DIM + _time_axis(span, inner) + OFF)
+
+        lv = list(st.get("levels") or [])
+        peak = max(st.get("level_peak", 1e-9), 1e-9)
+        # Decibels below the loudest block of the run, over a 40 dB window:
+        # a linear bar spends nine tenths of its height on the loudest tenth
+        # of the speech and shows the rest as nothing.
+        db = [(20.0 * math.log10(max(v, 1e-12) / peak)) if v > 0 else -40.0 for v in lv]
+        audiohdr = self._wide("audio level", "last %.1f s, -40 .. 0 dB" % (
+            len(lv) * st.get("frame_ms", 0) / 1000.0))
+        audiorow = self._full(_spark(db, inner, -40.0, 0.0, CYAN, -18.0)
+                              if db else DIM + "silent" + OFF)
+
+        last = _safe(st.get("last") or "", 100) or (DIM + "no detection yet" + OFF)
+
+        return [
+            head,
+            self._top("run", "detections"),
+            self._row(("elapsed", "%s / %s" % (_hms(st.get("elapsed", 0)),
+                                               _hms(st.get("total", 0)))),
+                      ("events", "%d" % st.get("events", 0))),
+            self._row(("realtime", "%s%.2fx%s   frame %.0f ms, %.1f MiB"
+                       % (xc, x, OFF, st.get("frame_ms", 0), st.get("frame_mib", 0))),
+                      ("captures", "%d / %d" % (st.get("captures", 0),
+                                                st.get("max_captures", 0)))),
+            self._row(("tuned", _safe(st.get("tuned", ""), 60)),
+                      ("impulse/clip", "%d / %s%d%s"
+                       % (st.get("impulses", 0), cc, clipped, OFF))),
+            self._mid("audio", "recording"),
+            self._row(("squelch", squelch), ("state", rstate)),
+            self._row(("level", level), ("file", rfile)),
+            self._row(("device", _safe(st.get("device", ""), 40) or DIM + "system default" + OFF),
+                      ("preroll/lost", "%.1fs / %d,%d"
+                       % (st.get("preroll", 0.0), st.get("cap_drops", 0),
+                          st.get("audio_drops", 0)))),
+            bandhdr,
+            bandrow,
+            bandaxis,
+            audiohdr,
+            audiorow,
+            self._wide("last detection"),
+            self._full(last),
+            self._bot(_safe(st.get("keys", ""), 48)),
+        ]
+
+    def log(self, text):
+        self.stream.write(text + "\n")
+        self.stream.flush()

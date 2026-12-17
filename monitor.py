@@ -10,7 +10,11 @@ power spectrum, the spectrum is split along the 25 kHz channel grid, and every
 channel is compared against its own rolling baseline. When one rises above that
 baseline and stays up, the raw IQ around the event is written to disk.
 
-Feed it SC16Q11 samples on stdin or through a FIFO; see airband-monitor.
+Feed it samples on stdin or through a FIFO; see airband-monitor. Two sample
+formats are read, because the two radios this runs on do not agree: a bladeRF
+writes 16-bit SC16Q11, a HackRF writes 8-bit. Eight-bit input is widened on
+the way in, so everything past the read, captures included, is one format and
+`analyse.py` does not need to know which radio produced a file.
 """
 from __future__ import annotations
 
@@ -26,12 +30,18 @@ from collections import deque
 
 import numpy as np
 
+import control
+import dashboard
 import iqlib
 
 NFFT = 8192              # 2441 Hz bins at 20 MSPS
 WINDOWS = 24             # FFTs averaged per frame
-CHUNK = 2_097_152        # samples per frame: 8 MiB, 105 ms at 20 MSPS
+FRAME_MS = 105.0         # a frame of this length, whatever the sample rate
+FRAME_UNIT = 2048        # frames are a whole number of these, to keep them tidy
 CLIP = 2040              # SC16Q11 is 12 bit signed, so this is near full scale
+S8_SCALE = 16            # 8 bit to the 12 bit domain: +-127 becomes +-2032
+S8_CLIP = 126 * S8_SCALE # one count below full scale, the same guard as CLIP
+FORMATS = {"s16": ("<i2", 4, CLIP), "s8": ("<i1", 2, S8_CLIP)}
 START_WAIT = 30.0        # seconds to wait for the radio's first sample
 STALL_WAIT = 2.0         # seconds of mid-stream silence that means the stream died
 
@@ -43,7 +53,27 @@ def grid_offset_centre(lo, hi, step):
     return lo + round((mid - lo) / step) * step + step / 2
 
 
-def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=()):
+def _toggle(speaker, directory):
+    """Start or stop a recording, and say which on the log."""
+    now = speaker.record_toggle(directory)
+    print("  recording %s" % ("started" if now else "stopped"), flush=True)
+
+
+def frame_samples(rate, frame_ms):
+    """Samples per frame, so that a frame lasts the same time at any rate.
+
+    Holding the sample count fixed instead made a frame 1.05 s at 2 MSPS,
+    which is a tenth of the shortest transmission worth hearing: the squelch
+    opened a second late and the first word of every call was gone. The
+    detector's constants are all counted in frames, so pinning the frame to
+    a duration keeps the baseline, the hold and the capture window at the
+    same number of seconds whatever the radio is doing.
+    """
+    n = int(round(rate * frame_ms / 1000.0 / FRAME_UNIT)) * FRAME_UNIT
+    return max(n, NFFT * 2)
+
+
+def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=(), only=()):
     """Map each channel onto the FFT bins that fall inside it.
 
     exclude drops channels outright. A local interferer transmits whenever it
@@ -57,6 +87,10 @@ def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=()):
     wanted = np.arange(lo, hi + 1, step)
     for bad in exclude:
         wanted = wanted[np.abs(wanted - bad) > step / 2]
+    if only:
+        # Snap to the grid rather than demand an exact match, so a channel can
+        # be named the way it is written on a chart.
+        wanted = wanted[sorted({int(np.argmin(np.abs(wanted - f))) for f in only})]
     if not len(wanted):
         raise SystemExit("every channel of the requested range was excluded")
     spans = [np.where(np.abs(freqs - f) <= halfbw)[0] for f in wanted]
@@ -70,17 +104,17 @@ def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=()):
     return chans, starts, ends
 
 
-def inject(raw, spec, frame, center, sample_rate):
+def inject(raw, spec, frame, center, sample_rate, chunk):
     """Add a synthetic AM signal of known strength, to test the detector.
 
     Zero events only mean something if the detector can be shown to work. This
     is how the detection floor in the README was measured.
     """
     freq_hz, level_db, period_s, on_s = spec
-    now = frame * CHUNK / sample_rate
+    now = frame * chunk / sample_rate
     if (now % period_s) >= on_s:
         return raw
-    k = np.arange(CHUNK, dtype=np.float64)
+    k = np.arange(chunk, dtype=np.float64)
     phase = 2 * np.pi * (freq_hz - center) / sample_rate * k + frame * 0.7
     amp = (10 ** (level_db / 20.0)) * 2048.0
     mod = 1.0 + 0.6 * np.sin(2 * np.pi * 1000.0 / sample_rate * k)
@@ -208,7 +242,12 @@ def main(argv=None):
         description="Detect transmissions across the whole VHF airband at once.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("source", help="FIFO or file of interleaved int16 IQ, or - for stdin")
+    p.add_argument("source", nargs="?",
+                   help="FIFO or file of interleaved IQ, or - for stdin. Only "
+                        "--list-audio-devices runs without one")
+    p.add_argument("--format", choices=sorted(FORMATS), default="s16",
+                   help="sample format on the source: s16 is SC16Q11 as a "
+                        "bladeRF writes it, s8 is 8-bit as a HackRF writes it")
     p.add_argument("--seconds", type=float, default=3600.0, help="how long to run")
     p.add_argument("--events", default="events.jsonl", help="where to append detections")
 
@@ -223,6 +262,9 @@ def main(argv=None):
     rf.add_argument("--step", type=float, default=25e3, help="channel spacing in Hz")
     rf.add_argument("--halfbw", type=float, default=3.5e3,
                     help="half width integrated per channel, in Hz")
+    rf.add_argument("--only", default="", metavar="MHZ[,MHZ...]",
+                    help="watch only these channels, snapped to the grid. One "
+                         "channel makes this a receiver rather than a monitor")
     rf.add_argument("--exclude", default="", metavar="MHZ[,MHZ...]",
                     help="channels to ignore, for a local interferer that would "
                          "otherwise be detected whenever it is powered")
@@ -252,6 +294,31 @@ def main(argv=None):
     cap.add_argument("--max-captures", type=int, default=12,
                      help="captures per run, as a disk guard")
 
+    aud = p.add_argument_group("audio")
+    aud.add_argument("--audio", action="store_true",
+                     help="play the channel that is transmitting, silent otherwise")
+    aud.add_argument("--audio-rate", type=int, default=16000,
+                     help="audio sample rate in Hz; must divide the sample rate")
+    aud.add_argument("--audio-hang", type=float, default=0.8, metavar="SECONDS",
+                     help="how long the squelch stays open after a transmission "
+                          "ends, so that a pause mid-sentence does not cut it off")
+    aud.add_argument("--audio-gain", type=float, default=1.0,
+                     help="multiplies the level after the automatic gain")
+    aud.add_argument("--audio-cmd", metavar="CMD",
+                     help="command that plays raw mono s16 on stdin; "
+                          "ffplay is used when this is not given")
+    aud.add_argument("--audio-wav", metavar="FILE",
+                     help="also write everything played to this wav")
+    aud.add_argument("--audio-device", type=int, metavar="N",
+                     help="play to this CoreAudio device instead of the system "
+                          "default; --list-audio-devices prints the numbers")
+    aud.add_argument("--list-audio-devices", action="store_true",
+                     help="print the audio devices and exit")
+    aud.add_argument("--record-dir", default="recordings", metavar="DIR",
+                     help="where r writes a recording")
+    aud.add_argument("--record-preroll", type=float, default=10.0, metavar="SECONDS",
+                     help="audio held in memory so that starting a recording "
+                          "also keeps what has just been heard")
     p.add_argument("--inject", metavar="MHZ:dBFS:PERIOD:ON",
                    help="add a synthetic AM signal to test the detector, "
                         "for example xxx.xxx:-55:25:4")
@@ -269,17 +336,60 @@ def main(argv=None):
                    help="give up after this much wall time even if fewer frames "
                         "than --seconds have arrived; 0 means 1.25 x --seconds "
                         "plus 30 s")
+    p.add_argument("--frame-ms", type=float, default=FRAME_MS, metavar="MS",
+                   help="length of one analysis frame; every frame count in "
+                        "the detector is measured in these")
+    p.add_argument("--radio-name", default="", metavar="NAME",
+                   help="what to call the radio on the panel; the launcher "
+                        "fills this in")
+    p.add_argument("--no-dashboard", action="store_true",
+                   help="do not draw the live panel; log lines only, which is "
+                        "what a pipe or a log file wants")
     p.add_argument("--quiet", action="store_true", help="suppress progress lines")
     args = p.parse_args(argv)
 
+    if args.list_audio_devices:
+        import audiolib
+        devs = audiolib.output_devices()
+        if not devs:
+            print("no devices found; is ffmpeg installed?")
+            return 1
+        print("CoreAudio devices (inputs are listed too; the numbering is shared):")
+        for i, name in devs:
+            print("  %2d  %s" % (i, name))
+        print("\nPass one to --audio-device.")
+        return 0
+    if not args.source:
+        p.error("a source is required")
+
     rate = int(args.sample_rate)
+    CHUNK = frame_samples(rate, args.frame_ms)
+    in_dtype, in_bytes, clip_at = FORMATS[args.format]
     center = args.center or grid_offset_centre(args.low, args.high, args.step)
     excluded = [float(x) * 1e6 for x in args.exclude.split(",") if x.strip()]
+    only = [float(x) * 1e6 for x in args.only.split(",") if x.strip()]
     chans, starts, ends = build_channels(
-        center, rate, args.low, args.high, args.step, args.halfbw, excluded)
+        center, rate, args.low, args.high, args.step, args.halfbw, excluded, only)
     nch = len(chans)
     if excluded and not args.quiet:
         print("ignoring %s MHz" % ", ".join("%.4f" % (x / 1e6) for x in excluded),
+              flush=True)
+    # The contrast test asks whether a channel stands above its neighbours. On
+    # a handful of channels there are no neighbours to speak of, the median of
+    # an empty slice is nan, and every comparison against it is false, so the
+    # detector would report nothing at all. Drop the test instead, and say so:
+    # the rolling baseline still rejects anything that is steady.
+    use_contrast = nch >= 5
+    if only and not args.quiet:
+        print("watching only %s MHz" % ", ".join("%.4f" % (c / 1e6) for c in chans),
+              flush=True)
+        if not use_contrast:
+            print("  (%d channel%s, so the neighbour-contrast test is off)"
+                  % (nch, "" if nch == 1 else "s"), flush=True)
+
+    if not args.quiet:
+        print("frame %d samples, %.0f ms, %.1f MiB"
+              % (CHUNK, 1000.0 * CHUNK / rate, CHUNK * in_bytes / 1048576.0),
               flush=True)
 
     win = np.hanning(NFFT)
@@ -296,10 +406,11 @@ def main(argv=None):
     writer = CaptureWriter(args.capture_queue
                            or args.pre_frames + args.post_frames + 8)
     capturing, cap_left, cap_name, ncap = False, 0, None, 0
+    last_snr = None
     if not args.no_capture:
         os.makedirs(args.capture_dir, exist_ok=True)
 
-    nbytes = CHUNK * 4
+    nbytes = CHUNK * in_bytes
     frame, target = 0, int(args.seconds * rate / CHUNK)
     wall_limit = args.wall_limit or (1.25 * args.seconds + 30.0)
     # How long a detection must hold before it is worth a capture. Starting at
@@ -312,6 +423,62 @@ def main(argv=None):
     hold_for = max(args.min_frames,
                    min(args.capture_after or 2 * args.min_frames,
                        args.pre_frames - 1))
+    # The audio follows the detector rather than a threshold of its own, so
+    # what is heard and what is logged can never disagree. On a single channel
+    # it never retunes, which makes the whole thing a receiver with a squelch.
+    speaker, sel = None, 0
+    if args.audio:
+        import audiolib
+        try:
+            speaker = audiolib.Speaker(
+                float(chans[sel]) - center, rate, args.audio_rate,
+                hang_s=args.audio_hang, gain=args.audio_gain,
+                cmd=args.audio_cmd, wav_path=args.audio_wav,
+                device=args.audio_device, preroll_s=args.record_preroll)
+        except ValueError as exc:
+            raise SystemExit("--audio-rate %d: %s" % (args.audio_rate, exc))
+        if not args.quiet:
+            print("audio on: %s, squelch opens on a detection and hangs %.1f s"
+                  % ("%.4f MHz" % (float(chans[sel]) / 1e6) if nch == 1
+                     else "following whichever channel transmits",
+                     args.audio_hang), flush=True)
+
+    device_name = ""
+    if speaker is not None and args.audio_device is not None:
+        for i, n in audiolib.output_devices():
+            if i == args.audio_device:
+                device_name = n
+                break
+
+    # Recording is started by hand, so there has to be a hand to start it.
+    # A key is read from /dev/tty rather than stdin, because stdin may be the
+    # IQ itself; a signal does the same job for anything without a terminal.
+    keys = None
+    if speaker is not None:
+        keys = control.Keys()
+        if keys.enabled:
+            keys.bind("r", lambda: _toggle(speaker, args.record_dir))
+        control.on_signal(lambda: _toggle(speaker, args.record_dir))
+
+    dash = dashboard.Dashboard(enabled=not (args.no_dashboard or args.quiet))
+    tuned = ("%.4f MHz" % (float(chans[0]) / 1e6) if nch == 1
+             else "%d channels, %.3f-%.3f MHz"
+                  % (nch, float(chans[0]) / 1e6, float(chans[-1]) / 1e6))
+    state = {
+        "radio": args.radio_name, "tuned": tuned, "rate": rate,
+        "format": args.format, "total": args.seconds,
+        "frame_ms": 1000.0 * CHUNK / rate, "threshold": args.threshold,
+        "audio": bool(speaker), "max_captures": args.max_captures,
+        "snr": float("nan"), "last": None,
+        "frame_mib": CHUNK * in_bytes / 1048576.0,
+        "band": (float(chans[0]), float(chans[-1])), "nch": nch,
+        "device": device_name,
+        "keys": ("[r] record   [ctrl-c] stop" if keys and keys.enabled
+                 else ("kill -USR1 %d to record" % os.getpid() if speaker
+                       else "[ctrl-c] stop")),
+    }
+    snr_hist = deque(maxlen=300)
+
     mark_frame = mark_wall = 0.0
     t0 = wall0 = time.time()
     clipped = impulses = empties = 0
@@ -358,17 +525,21 @@ def main(argv=None):
                 empties = 0
                 got += n
 
-            raw = np.frombuffer(buf, dtype="<i2")
+            raw = np.frombuffer(buf, dtype=in_dtype)
+            if args.format == "s8":
+                # Widen rather than carry the format downstream. The injector,
+                # the capture files, analyse.py and the audio all speak the
+                # 12-bit domain, and one conversion here is cheaper than four
+                # code paths. What it cannot put back is resolution: a capture
+                # from 8-bit input is 16-bit wide and 8 bits deep.
+                raw = raw.astype(np.int16) * S8_SCALE
             if injector:
-                raw = inject(raw, injector, frame, center, rate)
-                # Put the injected samples back into the buffer before it is
-                # copied, so a capture carries what the detector saw. Injecting
-                # after the copy is why injected captures came out empty, which
-                # left the capture path with no self-test of its own: a bug in
-                # it could only be found by writing a separate one.
-                buf[:] = raw.astype("<i2").tobytes()
+                # The injected samples must reach the capture as well, or the
+                # capture path has no self-test of its own: a bug in it could
+                # then only be found by writing a separate one.
+                raw = inject(raw, injector, frame, center, rate, CHUNK)
 
-            block = bytes(buf)
+            block = raw.tobytes()
             if capturing:
                 if not writer.send("data", block):
                     # The queue is full, so the disk is not keeping up. Give up
@@ -393,16 +564,18 @@ def main(argv=None):
             # neither searched for detections nor folded into the baseline.
             # Counting it and using it anyway is how a run at 40 dB of gain,
             # saturated in every frame, still reported seven events.
-            saturated = peak >= CLIP
+            saturated = peak >= clip_at
             if saturated:
                 clipped += 1
 
             cum = np.concatenate(([0.0], np.cumsum(acc)))
             power_db = (10 * np.log10(np.maximum(cum[ends] - cum[starts], 1e-12))).astype(np.float32)
 
+            hot = set()
             if nfilled >= 60:
                 base = np.median(hist[:nfilled], axis=0)
                 snr = power_db - base
+                last_snr = snr
                 cand = np.where(snr > args.threshold)[0]
                 if len(cand) > args.max_hot:
                     impulses += 1          # broadband click, not an 8 kHz channel
@@ -411,6 +584,9 @@ def main(argv=None):
                     cand = cand[:0]
                 hot = set()
                 for c in cand:
+                    if not use_contrast:
+                        hot.add(int(c))
+                        continue
                     a = max(0, c - args.contrast_span)
                     b = min(nch, c + args.contrast_span + 1)
                     local = np.median(np.delete(power_db[a:b], c - a))
@@ -431,6 +607,10 @@ def main(argv=None):
                             events.append(ev)
                             fo.write(json.dumps(ev) + "\n")
                             fo.flush()
+                            state["last"] = ("%s  %.4f MHz  %.2f s  %.1f dB"
+                                             % (ev["clock"], ev["mhz"], ev["dur"], ev["snr"]))
+                            if not args.quiet:
+                                print("  %s" % state["last"], flush=True)
 
                 ripe = [c for c in hot if c in active and active[c][2] + 1 == hold_for]
                 if ripe and not capturing and not args.no_capture and ncap < args.max_captures:
@@ -457,6 +637,53 @@ def main(argv=None):
                         active[c][2] += 1
                     else:
                         active[c] = [frame, float(snr[c]), 1]
+
+            if speaker is not None:
+                # Every frame is fed, open or shut: the filters carry state
+                # between blocks and skipping one puts a step in the middle of
+                # the audio. Only the gate decides what is heard.
+                retune = None
+                live = sel in hot
+                if not live and hot and nch > 1 and not speaker.gate.open:
+                    sel = sorted(hot)[0]
+                    retune = float(chans[sel]) - center
+                    live = True
+                speaker.send(block, live, retune)
+
+            if dash.enabled:
+                now = time.time()
+                recv = (frame + 1) * CHUNK / rate
+                # With audio the bar follows what is being listened to. With
+                # no audio there is no "current" channel, so it follows the
+                # loudest, which is the only number worth a bar.
+                if last_snr is None:
+                    live = float("nan")
+                elif speaker is not None:
+                    live = float(last_snr[sel])
+                else:
+                    live = float(last_snr.max())
+                snr_hist.append(live)
+                state.update(
+                    spectrum=(last_snr if nch > 1 else None),
+                    snr_hist=(None if nch > 1 else snr_hist),
+                    hist_seconds=len(snr_hist) * CHUNK / rate,
+                    levels=(speaker.levels if speaker else None),
+                    level_peak=(speaker.level_peak if speaker else 1e-9),
+                    recording=bool(speaker and speaker.recording),
+                    rec_seconds=(speaker.rec_samples / args.audio_rate
+                                 if speaker else 0.0),
+                    rec_name=(os.path.basename(speaker.rec_path)
+                              if speaker and speaker.rec_path else ""),
+                    preroll=(speaker.preroll_seconds if speaker else 0.0),
+                    elapsed=recv, realtime=recv / max(now - t0, 1e-6),
+                    open=bool(speaker and speaker.gate.open),
+                    listening=("%.4f MHz" % (float(chans[sel]) / 1e6)) if speaker else "",
+                    snr=live, events=len(events), captures=ncap,
+                    impulses=impulses, clipped=clipped,
+                    cap_drops=writer.dropped,
+                    audio_drops=speaker.dropped if speaker else 0,
+                    )
+                dash.draw(state)
 
             if not saturated:
                 hist[hp] = power_db
@@ -497,8 +724,18 @@ def main(argv=None):
                 }
                 events.append(ev)
                 fo.write(json.dumps(ev) + "\n")
+        if keys is not None:
+            keys.stop()
+        dash.close()
         close_capture()
         writer.stop()
+        if speaker is not None:
+            speaker.stop()
+            if speaker.failed:
+                print("audio stopped: %s" % speaker.failed, flush=True)
+            if speaker.dropped:
+                print("  warning: dropped %d audio block(s); the player could "
+                      "not keep up" % speaker.dropped, flush=True)
         fo.close()
         if args.source != "-":
             src.close()

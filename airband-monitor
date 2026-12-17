@@ -1,10 +1,16 @@
 #!/bin/zsh
-# Drive a bladeRF into monitor.py, restarting if the stream dies.
+# Drive a radio into monitor.py, restarting if the stream dies.
 #
-# bladeRF-cli has been seen to exit without an error roughly eighteen minutes
-# into a run, with nothing in the USB logs. Rather than chase that, the run is
-# cut into segments and restarted; each restart costs about six seconds of
-# baseline rebuild.
+# Two radios, because they disagree about almost everything: a bladeRF 2.0 is
+# driven through bladeRF-cli and writes 16-bit samples, a HackRF One through
+# hackrf_transfer and writes 8-bit. The gain is one number on one and three on
+# the other. What they have in common is a stream of interleaved IQ into a
+# FIFO, so that is where the two paths meet and everything downstream is
+# shared.
+#
+# Either radio has been seen to stop without an error partway through a long
+# run. Rather than chase that, the run is cut into segments and restarted;
+# each restart costs about six seconds of baseline rebuild.
 set -u
 emulate -L zsh
 
@@ -12,25 +18,56 @@ HERE="$(cd -P "$(dirname "$0")" && pwd)"
 LOW=${LOW:-118000000}
 HIGH=${HIGH:-137975000}
 STEP=${STEP:-25000}
-CENTER=${CENTER:-$(( LOW + (((HIGH - LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))}
-RATE=${RATE:-20000000}
-GAIN=${GAIN:-20}
+RATE=${RATE:-}
 TOTAL=${TOTAL:-3600}
 SEGMENT=${SEGMENT:-600}
 EVENTS=${EVENTS:-$PWD/events.jsonl}
 CAPS=${CAPS:-$PWD/caps}
+RADIO=${RADIO:-auto}
+GAIN=${GAIN:-20}          # bladeRF, 0 to 60 dB
+LNA=${LNA:-24}            # HackRF, 0 to 40 dB in 8 dB steps
+VGA=${VGA:-20}            # HackRF, 0 to 62 dB in 2 dB steps
+AMP=${AMP:-0}             # HackRF front-end amplifier, 0 or 1
+CENTER=${CENTER:-}
+ONLY=""
+DEVICE=""
+RECDIR=""
+LISTEN=0
+RATE_SET=0; [[ -n $RATE ]] && RATE_SET=1
+CENTER_SET=0; [[ -n $CENTER ]] && CENTER_SET=1
 
 usage() {
   cat <<'USAGE'
-usage: airband-monitor [--total SECONDS] [--segment SECONDS] [--gain DB]
-                       [--center HZ] [--rate HZ] [--events FILE] [--caps DIR]
+usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
+                       [--segment SECONDS] [--gain DB] [--lna DB] [--vga DB]
+                       [--amp 0|1] [--center HZ] [--rate HZ] [--events FILE]
+                       [--caps DIR] [--only MHZ[,MHZ...]] [--listen]
+                       [--device N] [--list-devices] [--rec DIR]
                        [-- MONITOR ARGS...]
+
+  --radio   which radio to drive. The default looks for a bladeRF first and
+            then a HackRF, and uses whichever answers.
+  --only    watch these channels and no others, snapped to the 25 kHz grid.
+            One channel turns the whole thing into a receiver.
+  --device  play to this audio output; --list-devices prints the numbers
+  --rec     where a recording goes when you press r (default: recordings/)
+  --listen  play what is received and record nothing: silent until a channel
+            transmits, as a radio with its squelch set is silent.
+
+  --gain          bladeRF only, one figure, 0 to 60 dB.
+  --lna/--vga/--amp
+                  HackRF only. Raise the LNA until the noise floor lifts, then
+                  trim with the VGA. The amplifier is a last resort: it makes
+                  intermodulation out of the FM broadcast band next door.
 
 Everything after -- is passed straight to monitor.py, so detector settings and
 --inject work from here too.
 Replace xxx.xxx with a channel in MHz.
 
   airband-monitor --total 3600
+  airband-monitor --listen --only xxx.xxx
+  airband-monitor --radio hackrf --listen --only xxx.xxx
+  airband-monitor --listen --only xxx.xxx --device 3 --rec ~/atc
   airband-monitor --total 120 -- --inject xxx.xxx:-55:25:4 --no-capture
 USAGE
 }
@@ -38,40 +75,189 @@ USAGE
 MONARGS=()
 while (( $# )); do
   case "$1" in
+    --radio)   RADIO=$2; shift 2 ;;
     --total)   TOTAL=$2; shift 2 ;;
     --segment) SEGMENT=$2; shift 2 ;;
     --gain)    GAIN=$2; shift 2 ;;
-    --center)  CENTER=$2; shift 2 ;;
-    --rate)    RATE=$2; shift 2 ;;
+    --lna)     LNA=$2; shift 2 ;;
+    --vga)     VGA=$2; shift 2 ;;
+    --amp)     AMP=$2; shift 2 ;;
+    --center)  CENTER=$2; CENTER_SET=1; shift 2 ;;
+    --rate)    RATE=$2; RATE_SET=1; shift 2 ;;
     --events)  EVENTS=$2; shift 2 ;;
     --caps)    CAPS=$2; shift 2 ;;
+    --only)    ONLY=$2; shift 2 ;;
+    --device)  DEVICE=$2; shift 2 ;;
+    --rec)     RECDIR=$2; shift 2 ;;
+    --list-devices) exec python3 "$HERE/monitor.py" --list-audio-devices ;;
+    --listen)  LISTEN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --)        shift; MONARGS=("$@"); break ;;
     *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-command -v bladeRF-cli >/dev/null || { echo "bladeRF-cli not found in PATH" >&2; exit 1; }
-bladeRF-cli -p >/dev/null 2>&1 || { echo "no bladeRF found; is it plugged in and free?" >&2; exit 1; }
+# --- which radio ------------------------------------------------------------
+have_bladerf() { command -v bladeRF-cli >/dev/null && bladeRF-cli -p >/dev/null 2>&1 }
+have_hackrf()  { command -v hackrf_info >/dev/null && hackrf_info 2>/dev/null | grep -q "Serial number" }
 
-# Confirm the gain the device actually adopts. A gain written while the channel
-# is disabled is discarded without an error and the device stays at 60 dB, so
-# this check runs a short stream that exits cleanly and reads the value back.
-# Inside a segment the same print is buffered and lost when the stream is
-# killed, which is why the check is here instead.
-ACTUAL=$(bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+case $RADIO in
+  auto)
+    if have_bladerf; then RADIO=bladerf
+    elif have_hackrf; then RADIO=hackrf
+    else
+      echo "no radio found. Plug in a bladeRF or a HackRF, or name one with" >&2
+      echo "  --radio bladerf|hackrf  to see why that one is not answering." >&2
+      exit 1
+    fi
+    echo "radio: $RADIO (found by probing)" ;;
+  bladerf)
+    command -v bladeRF-cli >/dev/null || { echo "bladeRF-cli not found in PATH" >&2; exit 1; }
+    bladeRF-cli -p >/dev/null 2>&1 || { echo "no bladeRF found; is it plugged in and free?" >&2; exit 1; } ;;
+  hackrf)
+    command -v hackrf_transfer >/dev/null || { echo "hackrf_transfer not found in PATH (brew install hackrf)" >&2; exit 1; }
+    have_hackrf || { echo "no HackRF found; is it plugged in and free?" >&2; exit 1; } ;;
+  *) echo "unknown radio: $RADIO (want bladerf or hackrf)" >&2; exit 2 ;;
+esac
+
+case $RADIO in
+  bladerf) FORMAT=s16 ;;
+  hackrf)  FORMAT=s8  ;;
+esac
+
+# --- sample rate and centre -------------------------------------------------
+# A HackRF at 20 MSPS moves 40 MB/s over USB 2.0, which is its practical
+# ceiling, so watching one channel there defaults to a rate that fits
+# comfortably instead. The bladeRF is USB 3.0 and has the headroom.
+SINGLE=0
+[[ -n $ONLY && $ONLY != *,* ]] && SINGLE=1
+if (( ! RATE_SET )); then
+  if [[ $RADIO == hackrf ]] && (( SINGLE )); then
+    RATE=2000000
+    echo "rate: 2 MSPS, which is what one channel needs and what USB 2.0 carries"
+  else
+    RATE=20000000
+  fi
+fi
+
+SPAN=$(( HIGH - LOW + STEP ))
+if (( ! CENTER_SET )); then
+  if (( SPAN <= RATE )); then
+    # Mid-band, half a channel off the grid, so the receiver's own DC spike
+    # lands between two channels instead of inside one.
+    CENTER=$(( LOW + (((HIGH - LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))
+  elif (( SINGLE )); then
+    CENTER=$(printf '%.0f' $(( ONLY * 1000000 + STEP / 2.0 )))
+    echo "centre: ${CENTER} Hz, half a channel above ${ONLY} MHz, because the"
+    echo "        whole band does not fit in ${RATE} Hz"
+  else
+    echo "the band is $((SPAN/1000000)) MHz wide and the rate is $((RATE/1000000)) MHz," >&2
+    echo "so most of it would go unwatched. Raise --rate, or name one channel" >&2
+    echo "with --only so the radio can be tuned to it." >&2
+    exit 2
+  fi
+fi
+
+EXTRA=(--format "$FORMAT" --radio-name "$RADIO")
+[[ -n $ONLY ]] && EXTRA+=(--only "$ONLY")
+if (( LISTEN )); then
+  EXTRA+=(--audio --no-capture)
+  [[ -n $DEVICE ]] && EXTRA+=(--audio-device "$DEVICE")
+  [[ -n $RECDIR ]] && EXTRA+=(--record-dir "$RECDIR")
+  command -v ffplay >/dev/null || {
+    echo "--listen needs a player: brew install ffmpeg, or pass your own with" >&2
+    echo "  -- --audio-cmd 'CMD reading raw mono s16 on stdin'" >&2; exit 1; }
+fi
+
+# --- transmit safety --------------------------------------------------------
+# Nothing here ever starts a transmit stream. On the bladeRF every device
+# command names rx1; on the HackRF the mode is chosen by -r, and -t is the
+# transmit flag, which appears nowhere.
+#
+# What can put something out of a port without a stream is the bias tee. The
+# bladeRF's is read, switched off for the run and put back at the end. The
+# HackRF's is the antenna port power, and -p 0 turns it off for the run.
+#
+# One difference worth knowing: a bladeRF 2.0 has separate RX and TX
+# connectors, so an antenna on RX1 is not attached to anything that could
+# transmit. A HackRF has a single shared port, so that guarantee does not
+# exist there.
+#
+# None of the bladeRF bias-tee handling has been tried against hardware: it
+# was written with the device unplugged and checked against a stand-in.
+BIAS_BEFORE=""
+restore_bias() {
+  [[ -z $BIAS_BEFORE ]] && return
+  print -r -- "$BIAS_BEFORE" | while read -r ch st; do
+    case ${st:l} in
+      enabled)  bladeRF-cli -e "set biastee $ch on"  >/dev/null 2>&1 ;;
+      disabled) bladeRF-cli -e "set biastee $ch off" >/dev/null 2>&1 ;;
+    esac
+  done
+}
+
+if [[ $RADIO == bladerf ]]; then
+  BIAS_BEFORE=$(bladeRF-cli -e "print biastee" 2>/dev/null \
+    | sed -n 's/^[[:space:]]*Bias Tee (\([^)]*\)): *\(.*\)$/\1 \2/p')
+  if [[ -n $BIAS_BEFORE ]]; then
+    echo "bias tee before the run:"
+    print -r -- "$BIAS_BEFORE" | sed 's/^/  /'
+    # ${x:l} rather than a (#i) glob: emulate -L zsh leaves extended_glob off,
+    # and without it (#i) is matched as literal text, so every test silently
+    # fails and the warning below never appears.
+    print -r -- "$BIAS_BEFORE" | while read -r ch st; do
+      [[ ${ch:l} == tx* && ${st:l} == enabled ]] && \
+        echo "  warning: $ch bias tee is on, which puts DC on a transmit port"
+    done
+    for ch in tx1 tx2; do bladeRF-cli -e "set biastee $ch off" >/dev/null 2>&1; done
+  else
+    echo "bias tee state unavailable from this firmware; not changed"
+  fi
+fi
+
+# --- gain -------------------------------------------------------------------
+if [[ $RADIO == bladerf ]]; then
+  # Confirm the gain the device actually adopts. A gain written while the
+  # channel is disabled is discarded without an error and the device stays at
+  # 60 dB, so this check runs a short stream that exits cleanly and reads the
+  # value back. Inside a segment the same print is buffered and lost when the
+  # stream is killed, which is why the check is here instead.
+  ACTUAL=$(bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
 set bandwidth rx1 $RATE; set agc rx1 off; \
 rx config file=/dev/null format=bin n=$RATE; rx start; set gain rx1 $GAIN; \
 print gain rx1; rx wait" 2>/dev/null \
-  | awk '/Gain RX1 overall/ { print $4; exit }')
-if [[ -z $ACTUAL ]]; then
-  echo "warning: could not read the gain back from the device" >&2
-elif (( ACTUAL != GAIN )); then
-  echo "warning: asked for ${GAIN} dB, device adopted ${ACTUAL} dB" >&2
+    | awk '/Gain RX1 overall/ { print $4; exit }')
+  if [[ -z $ACTUAL ]]; then
+    echo "warning: could not read the gain back from the device" >&2
+  elif (( ACTUAL != GAIN )); then
+    echo "warning: asked for ${GAIN} dB, device adopted ${ACTUAL} dB" >&2
+  fi
+else
+  # The HackRF takes its gains in steps and silently rounds anything else, so
+  # they are rounded here where it can be said out loud.
+  r8=$(( (LNA + 4) / 8 * 8 )); (( r8 > 40 )) && r8=40; (( r8 < 0 )) && r8=0
+  r2=$(( (VGA + 1) / 2 * 2 )); (( r2 > 62 )) && r2=62; (( r2 < 0 )) && r2=0
+  (( r8 != LNA )) && echo "warning: LNA ${LNA} dB is not a multiple of 8, using ${r8}" >&2
+  (( r2 != VGA )) && echo "warning: VGA ${VGA} dB is not a multiple of 2, using ${r2}" >&2
+  LNA=$r8; VGA=$r2
+  # The baseband filter defaults to three quarters of the sample rate, which
+  # would cut the edges off the band. Take the narrowest offered value that
+  # still covers what is being sampled.
+  BBFILT=28000000
+  for w in 1750000 2500000 3500000 5000000 5500000 6000000 7000000 8000000 \
+           9000000 10000000 12000000 14000000 15000000 20000000 24000000 28000000; do
+    if (( w >= RATE )); then BBFILT=$w; break; fi
+  done
+  printf 'hackrf: LNA %s dB, VGA %s dB, amp %s, baseband filter %.2f MHz\n' \
+         "$LNA" "$VGA" "$AMP" $(( BBFILT / 1000000.0 ))
+  (( AMP )) && echo "  warning: the amplifier is on; if phantom carriers appear, the FM" \
+                    "broadcast band below is intermodulating. Turn it off first."
 fi
 
+echo "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, format $FORMAT"
+
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
-RXLOG=${RXLOG:-$PWD/bladerf-cli.log}
+RXLOG=${RXLOG:-$PWD/radio.log}
 MON_PID=""; RX_PID=""
 cleanup() {
   if [[ -n $RX_PID ]]; then
@@ -80,8 +266,27 @@ cleanup() {
     kill -9 $RX_PID 2>/dev/null
   fi
   rm -f "$FIFO"
+  restore_bias
 }
 trap cleanup EXIT INT TERM
+
+start_radio() {
+  if [[ $RADIO == bladerf ]]; then
+    # Gain is set after "rx start", not before: on a bladeRF 2.0 a gain written
+    # while the channel is still disabled is silently discarded and the device
+    # stays at its maximum, 60 dB, which overloads the front end and fills the
+    # band with intermodulation. "print gain" puts the gain that actually took
+    # effect in the log, because this failed quietly for a long time.
+    bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+set bandwidth rx1 $RATE; set agc rx1 off; \
+rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
+print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
+  else
+    hackrf_transfer -r "$FIFO" -f "$CENTER" -s "$RATE" -b "$BBFILT" \
+      -l "$LNA" -g "$VGA" -a "$AMP" -p 0 >>"$RXLOG" 2>&1 &
+  fi
+  RX_PID=$!
+}
 
 START=$(date +%s); SEG=0
 while :; do
@@ -94,24 +299,16 @@ while :; do
 
   rm -f "$FIFO"; mkfifo "$FIFO"
   python3 "$HERE/monitor.py" "$FIFO" --seconds "$THIS" --events "$EVENTS" \
-          --capture-dir "$CAPS" --center "$CENTER" --sample-rate "$RATE" "${MONARGS[@]}" &
+          --capture-dir "$CAPS" --center "$CENTER" --sample-rate "$RATE" \
+          "${EXTRA[@]}" "${MONARGS[@]}" &
   MON_PID=$!
   sleep 1
-  # Gain is set after "rx start", not before: on a bladeRF 2.0 a gain written
-  # while the channel is still disabled is silently discarded and the device
-  # stays at its maximum, 60 dB, which overloads the front end and fills the
-  # band with intermodulation. "print gain" puts the gain that actually took
-  # effect in the log, because this failed quietly for a long time.
-  bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
-set bandwidth rx1 $RATE; set agc rx1 off; \
-rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
-print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
-  RX_PID=$!
+  start_radio
 
   wait $MON_PID
-  # SIGTERM first; bladeRF-cli blocked writing to a FIFO whose reader has gone
-  # has been seen to survive it, and a survivor holds the device so that every
-  # later segment fails with "no bladeRF device(s) available".
+  # SIGTERM first; a radio blocked writing to a FIFO whose reader has gone has
+  # been seen to survive it, and a survivor holds the device so that every
+  # later segment fails for want of one.
   if [[ -n $RX_PID ]]; then
     kill $RX_PID 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do
