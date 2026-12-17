@@ -286,7 +286,8 @@ For the launcher, before the `--`:
 | `--gain` | 20 dB | Set it from a sweep. Too much gain saturates the front end and manufactures detections. Watch the `clipped` count and keep it near zero. |
 | `--radio` | probe | `bladerf` or `hackrf`. |
 | `--center` | middle of the band | Held 12.5 kHz off the channel grid, so the receiver's DC spike lands between two channels instead of inside one. Keep that offset if you move it. With one channel named and a rate too narrow for the band, it is that channel plus half a step instead. |
-| `--rate` | 20 MSPS | 2 MSPS on a HackRF with one channel named. |
+| `--rate` | 20 MSPS | 2 MSPS with one channel named, on either radio. |
+| `--bandwidth` | the sample rate | The analog filter ahead of the converter, 200 kHz to 56 MHz on a bladeRF and a fixed list on a HackRF. Narrower than the rate keeps out-of-band power off the ADC; wider lets the band edges fold back in. Watching one channel next to something strong, narrowing it is the cheapest way to stop clipping: on 118.1 at 35 dB, 2 MHz gave 4 clipped frames in 25 s and 600 kHz gave 1. The value the device adopted is reported, and differs from the request on a HackRF, which only offers fixed widths. |
 | `--lna` `--vga` `--amp` | 24, 20, 0 | HackRF only, and rounded to the steps it accepts. Raise the LNA until the noise floor lifts, trim with the VGA, leave the amplifier alone. |
 | `--only` | none | Watch these channels and no others, as `xxx.xxx,xxx.xxx`, snapped to the grid. Fewer than five channels turns the neighbour-contrast test off, because there are no neighbours to compare against. |
 | `--listen` | off | Shorthand for `--audio --no-capture`. |

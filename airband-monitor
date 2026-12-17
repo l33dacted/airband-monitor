@@ -31,6 +31,7 @@ VGA=${VGA:-20}            # HackRF, 0 to 62 dB in 2 dB steps
 AMP=${AMP:-0}             # HackRF front-end amplifier, 0 or 1
 CENTER=${CENTER:-}
 ONLY=""
+BW=""
 DEVICE=""
 RECDIR=""
 LISTEN=0
@@ -49,7 +50,8 @@ usage() {
   cat <<'USAGE'
 usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
                        [--segment SECONDS] [--gain DB] [--lna DB] [--vga DB]
-                       [--amp 0|1] [--center HZ] [--rate HZ] [--events FILE]
+                       [--amp 0|1] [--center HZ] [--rate HZ] [--bandwidth HZ]
+                       [--events FILE]
                        [--caps DIR] [--only MHZ[,MHZ...]] [--listen]
                        [--device N] [--list-devices] [--rec DIR]
                        [-- MONITOR ARGS...]
@@ -58,6 +60,11 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
             then a HackRF, and uses whichever answers.
   --only    watch these channels and no others, snapped to the 25 kHz grid.
             One channel turns the whole thing into a receiver.
+  --bandwidth
+            analog filter ahead of the ADC, in Hz. The default matches the
+            sample rate. Narrowing it below the rate keeps out-of-band power
+            off the converter, which is worth doing when one channel is being
+            watched; widening it past the rate lets the edges alias.
   --device  play to this audio output; --list-devices prints the numbers
   --rec     where a recording goes when you press r (default: recordings/)
   --listen  play what is received and record nothing: silent until a channel
@@ -96,6 +103,7 @@ while (( $# )); do
     --events)  EVENTS=$2; shift 2 ;;
     --caps)    CAPS=$2; shift 2 ;;
     --only)    ONLY=$2; shift 2 ;;
+    --bandwidth) BW=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
     --rec)     RECDIR=$2; shift 2 ;;
     --list-devices) exec python3 "$HERE/monitor.py" --list-audio-devices ;;
@@ -205,6 +213,23 @@ if (( LISTEN )); then
     echo "  -- --audio-cmd 'CMD reading raw mono s16 on stdin'" >&2; exit 1; }
 fi
 
+# --- analog bandwidth -------------------------------------------------------
+# The filter ahead of the converter. Matching it to the sample rate is the
+# usual default and is what both radios get here. Narrower keeps out-of-band
+# power off the ADC, which is what matters when one channel is being watched
+# and something strong sits nearby; wider lets the band edges fold back in.
+if [[ -z $BW ]]; then
+  BW=$RATE
+elif (( BW < 200000 || BW > 56000000 )); then
+  echo "--bandwidth $BW is outside what a bladeRF accepts, 200000 to 56000000" >&2
+  exit 2
+fi
+if (( BW > RATE )); then
+  warn "bandwidth $BW Hz is wider than the $RATE Hz sampled, so the edges alias"
+elif (( BW < RATE )); then
+  say "bandwidth $BW Hz against $RATE Hz sampled: the edges are filtered out"
+fi
+
 # --- transmit safety --------------------------------------------------------
 # Nothing here ever starts a transmit stream. On the bladeRF every device
 # command names rx1; on the HackRF the mode is chosen by -r, and -t is the
@@ -258,15 +283,24 @@ if [[ $RADIO == bladerf ]]; then
   # 60 dB, so this check runs a short stream that exits cleanly and reads the
   # value back. Inside a segment the same print is buffered and lost when the
   # stream is killed, which is why the check is here instead.
-  ACTUAL=$(bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
-set bandwidth rx1 $RATE; set agc rx1 off; \
+  # A short run that exits on its own, so its output is flushed and can be
+  # read. The streaming command below prints the same things, but it is killed
+  # rather than allowed to exit, and bladeRF-cli block-buffers stdout when it
+  # is redirected, so nothing it prints ever reaches the log.
+  PROBE=$(bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+set bandwidth rx1 $BW; set agc rx1 off; \
 rx config file=/dev/null format=bin n=$RATE; rx start; set gain rx1 $GAIN; \
-print gain rx1; rx wait" 2>/dev/null \
-    | awk '/Gain RX1 overall/ { print $4; exit }')
+print gain rx1; print bandwidth rx1; rx wait" 2>/dev/null)
+  ACTUAL=$(print -r -- "$PROBE" | awk '/Gain RX1 overall/ { print $4; exit }')
+  BW_GOT=$(print -r -- "$PROBE" | awk '/RX1 Bandwidth/ { print $3; exit }')
   if [[ -z $ACTUAL ]]; then
-    echo "warning: could not read the gain back from the device" >&2
+    warn "could not read the gain back from the device"
   elif (( ACTUAL != GAIN )); then
-    echo "warning: asked for ${GAIN} dB, device adopted ${ACTUAL} dB" >&2
+    warn "asked for ${GAIN} dB, device adopted ${ACTUAL} dB"
+  fi
+  if [[ -n $BW_GOT ]] && (( BW_GOT != BW )); then
+    warn "asked for ${BW} Hz of bandwidth, device adopted ${BW_GOT} Hz"
+    BW=$BW_GOT
   fi
 else
   # The HackRF takes its gains in steps and silently rounds anything else, so
@@ -280,17 +314,22 @@ else
   # would cut the edges off the band. Take the narrowest offered value that
   # still covers what is being sampled.
   BBFILT=28000000
+  BBWANT=$BW
   for w in 1750000 2500000 3500000 5000000 5500000 6000000 7000000 8000000 \
            9000000 10000000 12000000 14000000 15000000 20000000 24000000 28000000; do
-    if (( w >= RATE )); then BBFILT=$w; break; fi
+    if (( w >= BBWANT )); then BBFILT=$w; break; fi
   done
+  if [[ -n $BW ]] && (( BBFILT != BW )); then
+    warn "the HackRF offers fixed filter widths; $BW Hz became $BBFILT Hz"
+  fi
   printf 'hackrf: LNA %s dB, VGA %s dB, amp %s, baseband filter %.2f MHz\n' \
          "$LNA" "$VGA" "$AMP" $(( BBFILT / 1000000.0 ))
   (( AMP )) && echo "  warning: the amplifier is on; if phantom carriers appear, the FM" \
                     "broadcast band below is intermodulating. Turn it off first."
 fi
 
-say "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, format $FORMAT"
+[[ $RADIO == hackrf ]] && BW_SHOWN=$BBFILT || BW_SHOWN=$BW
+say "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, bandwidth $BW_SHOWN Hz, format $FORMAT"
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
 RXLOG=${RXLOG:-$PWD/radio.log}
@@ -331,7 +370,7 @@ start_radio() {
     # band with intermodulation. "print gain" puts the gain that actually took
     # effect in the log, because this failed quietly for a long time.
     bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
-set bandwidth rx1 $RATE; set agc rx1 off; \
+set bandwidth rx1 $BW; set agc rx1 off; \
 rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
 print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
   else
