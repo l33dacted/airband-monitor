@@ -146,6 +146,19 @@ are written, and a run restarting its segments appends rather than starts over.
 The default is whatever macOS is using. The list includes inputs, because
 CoreAudio numbers them all together; pick an output.
 
+To check the audio path without waiting for a real transmission, put a tone
+into the stream and listen to that:
+
+```sh
+./airband-monitor --total 30 --listen --only xxx.xxx --device 1 \
+  -- --inject xxx.xxx:-35:8:3 --min-frames 8
+```
+
+A three-second tone every eight seconds, loud enough to detect. Three events
+in thirty seconds means the radio, the detector, the squelch and the player
+are all working, and anything you do not hear after that is the band being
+quiet rather than the tool being broken.
+
 ### Recording a transmission you are listening to
 
 Press `r`. Press it again to stop. The file goes to `recordings/`, or wherever
@@ -305,6 +318,7 @@ be. A floor measured on a HackRF this way is optimistic.
 | ctrl-c does not stop it | Fixed. A trap that only cleaned up used to return to the loop, which started the next segment. | Update. One ctrl-c now ends the run and exits 130. |
 | `done.` mid-listen, then it starts again | The stream is restarted on a timer to survive `bladeRF-cli` exiting silently on a long unattended run. | `--listen` no longer segments; pass `--segment` to get it back. |
 | No panel, only log lines | The window is under 78 columns or 16 rows, or the output is piped. | It says which on the first line. Widen the window; the panel drops its traces to fit a short one. |
+| Wrong device, or an index that is an input | The one numbering covers inputs and outputs. | It refuses before the run and names the indexes that are outputs. |
 | Panel, but nothing audible | The player exited. | The squelch field reads `PLAYER STOPPED` with the reason beside it. Usually ffmpeg is missing: `brew install ffmpeg`. |
 | `radio produced no samples within 30 s` | `bladeRF-cli` did not start, or quit during setup | read `bladerf-cli.log` |
 | `No bladeRF device(s) available` | the device dropped off USB, or an old `bladeRF-cli` still holds it | reconnect it, and check `pgrep -fl bladeRF-cli` |

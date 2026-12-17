@@ -267,7 +267,11 @@ def output_devices():
     if not ff:
         return []
     try:
-        out = subprocess.run([ff, "-hide_banner", "-f", "lavfi", "-i", "sine=d=0.1",
+        # Silence, not a tone. The muxer has to be opened for it to print the
+        # list, and opening it plays whatever it was given: asking which
+        # devices exist should not make a noise on one of them.
+        out = subprocess.run([ff, "-hide_banner", "-f", "lavfi",
+                       "-i", "anullsrc=r=16000:cl=mono", "-t", "0.1",
                        "-f", "audiotoolbox", "-list_devices", "true", "-"],
                       capture_output=True, text=True, timeout=20).stderr
     except (OSError, subprocess.SubprocessError):
@@ -286,6 +290,31 @@ def output_devices():
                 name = rest[1].strip() if len(rest) > 1 and rest[1].strip() else "unnamed device"
             found.append((int(m.group(1)), name))
     return found
+
+
+def playable(index, timeout=12):
+    """Can ffmpeg actually play to this device? Returns None, or the reason.
+
+    The device list is one numbering for inputs and outputs together, so half
+    the rows it offers cannot be played to. Finding that out by starting the
+    run means a panel that says PLAYER STOPPED a second later; finding it out
+    here costs about a second and can name the ones that do work.
+    """
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return "ffmpeg is not installed"
+    try:
+        r = subprocess.run([ff, "-hide_banner", "-loglevel", "error",
+                            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                            "-t", "0.05", "-f", "audiotoolbox",
+                            "-audio_device_index", str(index), "-"],
+                           capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if r.returncode == 0 and not r.stderr.strip():
+        return None
+    first = (r.stderr.strip().splitlines() or ["it could not be opened"])[0]
+    return re.sub(r"^\[[^\]]*\]\s*", "", first)
 
 
 def find_player(out_rate, explicit=None, device=None):

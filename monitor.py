@@ -445,11 +445,20 @@ def main(argv=None):
                      args.audio_hang), flush=True)
 
     device_name = ""
-    if speaker is not None and args.audio_device is not None:
-        for i, n in audiolib.output_devices():
+    if args.audio and args.audio_device is not None and not args.audio_cmd:
+        devs = audiolib.output_devices()
+        for i, n in devs:
             if i == args.audio_device:
                 device_name = n
                 break
+        why = audiolib.playable(args.audio_device)
+        if why:
+            ok = [str(i) for i, _ in devs if audiolib.playable(i) is None]
+            raise SystemExit(
+                "--audio-device %d cannot be played to: %s\n"
+                "  That numbering covers inputs too. Outputs here: %s\n"
+                "  --list-audio-devices prints the names."
+                % (args.audio_device, why, ", ".join(ok) or "none found"))
 
     # Recording is started by hand, so there has to be a hand to start it.
     # A key is read from /dev/tty rather than stdin, because stdin may be the
