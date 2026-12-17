@@ -542,7 +542,7 @@ class Speaker:
 
     @property
     def frequency_label(self):
-        """The tuned channel as a filename fragment, e.g. 126.5000MHz."""
+        """The tuned channel as a filename fragment, e.g. xxx.xxx0MHz."""
         hz = self.frequency_hz
         if hz <= 0:
             return "unknown"

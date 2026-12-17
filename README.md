@@ -171,7 +171,7 @@ Press `r`. Press it again to stop. The file goes to `recordings/`, or wherever
 `--rec DIR` says:
 
 ```
-rec-126.5000MHz-20261217-13-38-17-704.wav
+rec-xxx.xxx0MHz-20261217-13-38-17-704.wav
     |           |        |  |  |  |
     |           |        |  |  |  milliseconds
     |           |        h  m  s
@@ -247,13 +247,13 @@ is actually asking, which is **which channels carry anything**. So that panel
 replaces the audio trace with a ranked tally:
 
 ```
-├─ band  118.025 - 137.975 MHz  (799 ch) ──────────────── 3 dB opens the squelch ─┤
+├─ band  118.000 - 137.975 MHz  (799 ch) ──────────────── 3 dB opens the squelch ─┤
 │  25dB·                                                                          │
 │      ·        █                                                                 │
 │     0┤ ▁▂▁▁▁▁▂█▁▁▁▁▂▁▂▂▁▂▁▂▁▂▁▂▂▂▁▇▁▁▁▁▂▁▁▁▂▂▂▂▁▁▁▁▁▂▁▂▁▁▁▁▂▂▂▂▁▁▂▄▁▂▁▁▂▂▁▁▁▁▂▁│
 │        └118       └120       └123       └125       └127       └130       └132   │
 ├─ busiest channels ─────────────────────────────── 11 of 799 have carried anything ─┤
-│ 119.7500 x14  126.5000 x9  121.9000 x6  118.1000 x5  124.3000 x3  120.8000 x2    │
+│ xxx.xxx0 x14  xxx.xxx0 x9  xxx.xxx0 x6  xxx.xxx0 x5  xxx.xxx0 x3  xxx.xxx0 x2     │
 ```
 
 Channels transmitting right now are marked. The counts are of whole
@@ -287,7 +287,7 @@ For the launcher, before the `--`:
 | `--radio` | probe | `bladerf` or `hackrf`. |
 | `--center` | middle of the band | Held 12.5 kHz off the channel grid, so the receiver's DC spike lands between two channels instead of inside one. Keep that offset if you move it. With one channel named and a rate too narrow for the band, it is that channel plus half a step instead. |
 | `--rate` | 20 MSPS | 2 MSPS with one channel named, on either radio. |
-| `--bandwidth` | the sample rate | The analog filter ahead of the converter, 200 kHz to 56 MHz on a bladeRF and a fixed list on a HackRF. Narrower than the rate keeps out-of-band power off the ADC; wider lets the band edges fold back in. Watching one channel next to something strong, narrowing it is the cheapest way to stop clipping: on 118.1 at 35 dB, 2 MHz gave 4 clipped frames in 25 s and 600 kHz gave 1. The value the device adopted is reported, and differs from the request on a HackRF, which only offers fixed widths. |
+| `--bandwidth` | the sample rate | The analog filter ahead of the converter, 200 kHz to 56 MHz on a bladeRF and a fixed list on a HackRF. Narrower than the rate keeps out-of-band power off the ADC; wider lets the band edges fold back in. Watching one channel next to something strong, narrowing it is the cheapest way to stop clipping: on one busy channel at 35 dB, 2 MHz gave 4 clipped frames in 25 s and 600 kHz gave 1. The value the device adopted is reported, and differs from the request on a HackRF, which only offers fixed widths. |
 | `--lna` `--vga` `--amp` | 24, 20, 0 | HackRF only, and rounded to the steps it accepts. Raise the LNA until the noise floor lifts, trim with the VGA, leave the amplifier alone. |
 | `--only` | none | Watch these channels and no others, as `xxx.xxx,xxx.xxx`, snapped to the grid. Fewer than five channels turns the neighbour-contrast test off, because there are no neighbours to compare against. |
 | `--listen` | off | Shorthand for `--audio --no-capture`. |

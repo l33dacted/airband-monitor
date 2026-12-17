@@ -195,7 +195,7 @@ def _spark(values, width, lo, hi, colour=None, mark=None):
 
 
 def _tally(items, width, live=(), more=0):
-    """The busiest channels as one line: "119.7500 x14".
+    """The busiest channels as one line: "xxx.xxx0 x14".
 
     Watching 800 channels, the question is which of them carry anything, and
     that is a short list however long the run. The ones transmitting right now
