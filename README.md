@@ -99,10 +99,15 @@ Anything after `--` goes to the detector:
 | `--deviation` | 2500 Hz | nfm: deviation of a full-scale signal |
 | `--inject` | none | add a synthetic signal, `xxx.xxx:-55:25:4`. Repeat it to prove the detector finds several at once |
 | `--runs` | beside the events | where to write the run log |
+| `--group-gap` | 1 | channels below the threshold allowed inside one emission |
+| `--no-group` | off | report every channel separately instead |
 
 ## Output
 
-- `events.jsonl` — one line a detection: channel, time, duration, dB above baseline
+- `events.jsonl` — one line a detection: centre channel, time, duration, dB
+  above baseline, and how wide it was. A transmitter wider than the channel
+  step covers several channels at once; those are reported as the one emission
+  they are, with its centre and width, not once per channel
 - `events-runs.jsonl` — one line a run: what was watched, for how long, and how
   much it heard. Written whether anything was heard or not, so an hour of quiet
   and an hour that never started are not the same empty file

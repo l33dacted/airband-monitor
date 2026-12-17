@@ -35,6 +35,28 @@ import control
 import dashboard
 import iqlib
 
+def clusters(hot, gap):
+    """The live channels, as runs of neighbours. A run is one emission.
+
+    gap is how many silent channels may sit inside a run: a wide signal dips
+    below the threshold here and there across its own skirts, and a gap of one
+    bridges that without joining two transmitters that merely sit close.
+    """
+    if not hot:
+        return []
+    cs = sorted(hot)
+    out = []
+    lo = prev = cs[0]
+    for c in cs[1:]:
+        if c - prev <= gap + 1:
+            prev = c
+        else:
+            out.append((lo, prev))
+            lo = prev = c
+    out.append((lo, prev))
+    return out
+
+
 MODE_DEFAULTS = {
     #        channel    integrated   audio out   demodulated
     "am":  {"step": 25e3,  "halfbw": 3.5e3, "audio_rate": 16000, "audio_bw": 7000.0},
@@ -361,6 +383,14 @@ def main(argv=None):
     aud.add_argument("--record-preroll", type=float, default=10.0, metavar="SECONDS",
                      help="audio held in memory so that starting a recording "
                           "also keeps what has just been heard")
+    p.add_argument("--group-gap", type=int, default=1, metavar="N",
+                   help="how many channels below the threshold may sit inside "
+                        "one emission. 1 bridges the dips in a wide signal's "
+                        "skirts without joining two close transmitters")
+    p.add_argument("--no-group", action="store_true",
+                   help="report every channel separately, as before. A signal "
+                        "wider than the channel step then appears once per "
+                        "channel it covers")
     p.add_argument("--runs", metavar="FILE",
                    help="where to record one line a run: what was watched, "
                         "for how long, and how much it heard. Defaults to "
@@ -593,6 +623,8 @@ def main(argv=None):
     # that are ever used are what someone would want to tune to next.
     tally = {}
 
+    group_on = not args.no_group
+    next_id = 0
     mark_frame = mark_wall = 0.0
     t0 = wall0 = time.time()
     clipped = impulses = empties = 0
@@ -712,29 +744,89 @@ def main(argv=None):
                     if power_db[c] - local > args.contrast:
                         hot.add(int(c))
 
-                for c in list(active):
-                    if c not in hot:
-                        start, best, held = active.pop(c)
-                        if held >= args.min_frames:
-                            ev = {
-                                "clock": time.strftime("%H:%M:%S", time.localtime(wall0 + start * CHUNK / rate)),
-                                "t": round(start * CHUNK / rate, 2),
-                                "dur": round(held * CHUNK / rate, 2),
-                                "mhz": round(float(chans[c]) / 1e6, 4),
-                                "snr": round(best, 1),
-                            }
-                            events.append(ev)
-                            fo.write(json.dumps(ev) + "\n")
-                            fo.flush()
-                            tally[ev["mhz"]] = tally.get(ev["mhz"], 0) + 1
-                            state["last"] = ("%s  %.4f MHz  %.2f s  %.1f dB"
-                                             % (ev["clock"], ev["mhz"], ev["dur"], ev["snr"]))
-                            if not args.quiet:
-                                print(dashboard.line("event", state["last"]), flush=True)
+                # One transmitter wider than the channel step lights up every
+                # channel it covers, and the grid has no idea they are the same
+                # thing: a 125 kHz emission on a 12.5 kHz plan was reported as
+                # ten channels, each with its own event, which is the opposite
+                # of naming the frequency something is on. Group the channels
+                # that are live at once and carry the group, not its parts.
+                groups = clusters(hot, args.group_gap) if group_on else [
+                    (c, c) for c in sorted(hot)]
+                # Bridging neighbours belongs to the grouping, not to the
+                # matching: with a gap here as well, --no-group still welded
+                # single channels together frame to frame.
+                mgap = args.group_gap if group_on else 0
 
-                ripe = [c for c in hot if c in active and active[c][2] + 1 == hold_for]
+                # An emission drifts a channel or two between frames, so match
+                # on overlap rather than on the peak. A group may overlap more
+                # than one emission that was being tracked separately, and then
+                # they were one all along: merge them, or the ones that lose
+                # the race close out as events of their own and a single
+                # transmission is reported several times.
+                seen = set()
+                for lo, hi in groups:
+                    over = [k for k, a in active.items()
+                            if lo <= a["hi"] + mgap and hi >= a["lo"] - mgap]
+                    pk = max(range(lo, hi + 1), key=lambda i: float(snr[i]))
+                    if not over:
+                        active[next_id] = {"start": frame, "held": 1,
+                                           "lo": lo, "hi": hi,
+                                           "wlo": lo, "whi": hi,
+                                           "peak": pk, "best": float(snr[pk])}
+                        seen.add(next_id)
+                        next_id += 1
+                        continue
+                    k = over[0]
+                    a = active[k]
+                    for other in over[1:]:
+                        b = active.pop(other)
+                        seen.discard(other)
+                        a["start"] = min(a["start"], b["start"])
+                        a["held"] = max(a["held"], b["held"])
+                        a["wlo"] = min(a["wlo"], b["wlo"])
+                        a["whi"] = max(a["whi"], b["whi"])
+                        if b["best"] > a["best"]:
+                            a["best"], a["peak"] = b["best"], b["peak"]
+                    if k not in seen:
+                        a["held"] += 1
+                        seen.add(k)
+                    # lo/hi are this frame's extent, so a brief wide moment
+                    # does not leave the match window wide for good; wlo/whi
+                    # keep the widest seen, which is what gets reported.
+                    a["lo"], a["hi"] = lo, hi
+                    a["wlo"] = min(a["wlo"], lo)
+                    a["whi"] = max(a["whi"], hi)
+                    if float(snr[pk]) > a["best"]:
+                        a["best"] = float(snr[pk])
+                        a["peak"] = pk
+
+                for k in [k for k in active if k not in seen]:
+                    a = active.pop(k)
+                    if a["held"] >= args.min_frames:
+                        span = (a["whi"] - a["wlo"] + 1) * args.step
+                        ev = {
+                            "clock": time.strftime("%H:%M:%S", time.localtime(wall0 + a["start"] * CHUNK / rate)),
+                            "t": round(a["start"] * CHUNK / rate, 2),
+                            "dur": round(a["held"] * CHUNK / rate, 2),
+                            "mhz": round(float(chans[a["peak"]]) / 1e6, 4),
+                            "snr": round(a["best"], 1),
+                            "width_khz": round(span / 1e3, 1),
+                            "channels": a["whi"] - a["wlo"] + 1,
+                        }
+                        events.append(ev)
+                        fo.write(json.dumps(ev) + "\n")
+                        fo.flush()
+                        tally[ev["mhz"]] = tally.get(ev["mhz"], 0) + 1
+                        wide = ("  %.0f kHz" % ev["width_khz"]) if ev["channels"] > 1 else ""
+                        state["last"] = ("%s  %.4f MHz%s  %.2f s  %.1f dB"
+                                         % (ev["clock"], ev["mhz"], wide,
+                                            ev["dur"], ev["snr"]))
+                        if not args.quiet:
+                            print(dashboard.line("event", state["last"]), flush=True)
+
+                ripe = [k for k, a in active.items() if a["held"] == hold_for]
                 if ripe and not capturing and not args.no_capture and ncap < args.max_captures:
-                    c0 = ripe[0]
+                    c0 = active[ripe[0]]["peak"]
                     cap_name = os.path.join(
                         args.capture_dir,
                         "cap_%.4fMHz_t%07.1f.cs16" % (float(chans[c0]) / 1e6, frame * CHUNK / rate))
@@ -758,13 +850,6 @@ def main(argv=None):
                                              % (float(chans[c0]) / 1e6,
                                                 frame * CHUNK / rate)),
                               flush=True)
-
-                for c in hot:
-                    if c in active:
-                        active[c][1] = max(active[c][1], float(snr[c]))
-                        active[c][2] += 1
-                    else:
-                        active[c] = [frame, float(snr[c]), 1]
 
             if speaker is not None:
                 # Every frame is fed, open or shut: the filters carry state
@@ -846,14 +931,16 @@ def main(argv=None):
         if not args.quiet:
             print(dashboard.line("info", "stopped: %s" % exc), flush=True)
     finally:
-        for c, (start, best, held) in active.items():
-            if held >= args.min_frames:
+        for a in active.values():
+            if a["held"] >= args.min_frames:
                 ev = {
-                    "clock": time.strftime("%H:%M:%S", time.localtime(wall0 + start * CHUNK / rate)),
-                    "t": round(start * CHUNK / rate, 2),
-                    "dur": round(held * CHUNK / rate, 2),
-                    "mhz": round(float(chans[c]) / 1e6, 4),
-                    "snr": round(best, 1),
+                    "clock": time.strftime("%H:%M:%S", time.localtime(wall0 + a["start"] * CHUNK / rate)),
+                    "t": round(a["start"] * CHUNK / rate, 2),
+                    "dur": round(a["held"] * CHUNK / rate, 2),
+                    "mhz": round(float(chans[a["peak"]]) / 1e6, 4),
+                    "snr": round(a["best"], 1),
+                    "width_khz": round((a["whi"] - a["wlo"] + 1) * args.step / 1e3, 1),
+                    "channels": a["whi"] - a["wlo"] + 1,
                 }
                 events.append(ev)
                 fo.write(json.dumps(ev) + "\n")
