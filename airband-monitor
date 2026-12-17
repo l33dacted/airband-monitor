@@ -246,6 +246,24 @@ case $BAND in
      print -u2 -- "  or give --low, --high and --step in Hz."
      exit 2 ;;
 esac
+# --only names the one channel to listen to. On its own it was checked against
+# whatever band was left over, which with no --band is the airband, so asking
+# for a channel anywhere else was refused and told to say it again as --band.
+# A named channel is a band of one: build the band around it.
+if [[ -n $ONLY && -z $LOW ]]; then
+  OHZ=$(printf '%.0f' $(( ONLY * 1000000 )))
+  if (( OHZ >= 118000000 && OHZ <= 137975000 )); then
+    (( MODE_SET )) || MODE=am
+    STEP=${STEP:-25000}
+  else
+    (( MODE_SET )) || MODE=nfm
+    STEP=${STEP:-12500}
+  fi
+  # A whole number of steps either side, so the named channel lands exactly on
+  # the grid instead of half a channel off it.
+  LOW=$(( OHZ - 80 * STEP )); HIGH=$(( OHZ + 80 * STEP ))
+  say "--only ${ONLY} MHz with no --band: watching $(( 160 * STEP / 1000 )) kHz around it, $MODE"
+fi
 # A range inside the airband is air traffic whatever its name, and air
 # traffic is AM. Naming the mode still wins: this only fills the gap.
 if (( ! MODE_SET )) && [[ -n $LOW ]] && (( LOW >= 118000000 && HIGH <= 137975000 )); then
@@ -300,7 +318,10 @@ if (( ! RATE_SET )); then
     # megahertz of amateur band is eight megabytes a frame spent on spectrum
     # nobody is watching, and every frame has to be read, transformed and
     # thrown away inside its own 105 ms whether it holds anything or not.
+    # The window the radio needs, which for a band wider than it can see at
+    # once is capped: the rest is covered by sweeping, not by a wider window.
     WANT=$(( HIGH - LOW + STEP ))
+    (( WANT > 18000000 )) && WANT=18000000
     RATE=20000000
     for r in 2000000 4000000 8000000 10000000 20000000; do
       if (( r >= WANT * 11 / 10 )); then RATE=$r; break; fi
@@ -321,10 +342,10 @@ if (( ! CENTER_SET )); then
     say "centre: ${CENTER} Hz, half a channel above ${ONLY} MHz, because the"
     more "whole band does not fit in ${RATE} Hz"
   else
-    echo "the band is $((SPAN/1000000)) MHz wide and the rate is $((RATE/1000000)) MHz," >&2
-    echo "so most of it would go unwatched. Raise --rate, or name one channel" >&2
-    echo "with --only so the radio can be tuned to it." >&2
-    exit 2
+    # Wider than one tuning sees, and no single channel named: the tuner is
+    # moved across the band instead, one window a segment. Refusing here was
+    # the whole reason a band over the sample rate could not be asked for.
+    CENTER=$(( LOW + (((HIGH - LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))
   fi
 fi
 
@@ -333,7 +354,7 @@ EXTRA=(--format "$FORMAT" --radio-name "$RADIO")
 # one: without them the monitor falls back to its own airband defaults, finds
 # that none of 118 to 138 MHz is inside whatever was tuned, and says so in a
 # line that reads like a tuning fault rather than a plan that never arrived.
-EXTRA+=(--low "$LOW" --high "$HIGH" --step "$STEP")
+EXTRA+=(--step "$STEP")   # --low/--high are set per window, in the loop
 [[ $MODE != am ]] && EXTRA+=(--mode "$MODE")
 [[ -n $ONLY ]] && EXTRA+=(--only "$ONLY")
 if (( LISTEN )); then
@@ -510,16 +531,32 @@ start_radio() {
     # stays at its maximum, 60 dB, which overloads the front end and fills the
     # band with intermodulation. "print gain" puts the gain that actually took
     # effect in the log, because this failed quietly for a long time.
-    bladeRF-cli -e "set frequency rx1 $CENTER; set samplerate rx1 $RATE; \
+    bladeRF-cli -e "set frequency rx1 $SEG_CENTER; set samplerate rx1 $RATE; \
 set bandwidth rx1 $BW; set agc rx1 off; \
 rx config file=$FIFO format=bin n=0; rx start; set gain rx1 $GAIN; \
 print gain rx1; rx wait" >>"$RXLOG" 2>&1 &
   else
-    hackrf_transfer -r "$FIFO" -f "$CENTER" -s "$RATE" -b "$BBFILT" \
+    hackrf_transfer -r "$FIFO" -f "$SEG_CENTER" -s "$RATE" -b "$BBFILT" \
       -l "$LNA" -g "$VGA" -a "$AMP" -p 0 >>"$RXLOG" 2>&1 &
   fi
   RX_PID=$!
 }
+
+# A band wider than the radio sees at one tuning is covered by moving the
+# tuner across it, one window a segment. Before this, the channels outside the
+# window were simply dropped, so --band 400-470 watched 20 MHz of the 70 and
+# said nothing about the rest.
+USABLE=$(( RATE * 9 / 10 ))
+SPAN=$(( HIGH - LOW + STEP ))
+NWIN=1
+if (( SPAN > USABLE )); then
+  NWIN=$(( (SPAN + USABLE - 1) / USABLE ))
+  say "$(( SPAN / 1000000 )) MHz is wider than the $(( USABLE / 1000000 )) MHz one tuning sees, so it is swept in $NWIN windows, one a segment"
+  # Not a prediction: at 20 MSPS a segment costs about twice its own length in
+  # wall time, and --total counts wall time, so guessing how many windows fit
+  # is guessing the throughput. The run says at the end which ones it saw.
+  COVERED=""
+fi
 
 START=$(date +%s); SEG=0
 while :; do
@@ -538,6 +575,17 @@ while :; do
   fi
   (( LEFT < SEGMENT )) && THIS=$LEFT || THIS=$SEGMENT
   SEG=$(( SEG + 1 ))
+  if (( NWIN > 1 )); then
+    WIN=$(( (SEG - 1) % NWIN ))
+    SEG_LOW=$(( LOW + WIN * USABLE ))
+    SEG_HIGH=$(( SEG_LOW + USABLE - STEP ))
+    (( SEG_HIGH > HIGH )) && SEG_HIGH=$HIGH
+    SEG_CENTER=$(( SEG_LOW + (((SEG_HIGH - SEG_LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))
+    say "window $(( WIN + 1 ))/$NWIN: $(( SEG_LOW / 1000 )) to $(( SEG_HIGH / 1000 )) kHz"
+    [[ ":$COVERED:" == *":$WIN:"* ]] || COVERED="$COVERED:$WIN"
+  else
+    SEG_LOW=$LOW; SEG_HIGH=$HIGH; SEG_CENTER=$CENTER
+  fi
   SEG_START=$(date +%s)
   # Same gutter and rule as monitor.py's own lines, so the launcher's output
   # and the monitor's read as one log rather than two programs taking turns.
@@ -554,7 +602,8 @@ while :; do
 
   rm -f "$FIFO"; mkfifo "$FIFO"
   python3 "$HERE/monitor.py" "$FIFO" --seconds "$THIS" --events "$EVENTS" \
-          --capture-dir "$CAPS" --center "$CENTER" --sample-rate "$RATE" \
+          --capture-dir "$CAPS" --center "$SEG_CENTER" --sample-rate "$RATE" \
+          --low "$SEG_LOW" --high "$SEG_HIGH" \
           "${EXTRA[@]}" "${MONARGS[@]}" &
   MON_PID=$!
   sleep 1
@@ -592,4 +641,12 @@ while :; do
   (( STOP )) && break
   sleep 2
 done
+if (( NWIN > 1 )); then
+  NSEEN=$(( $(print -- "$COVERED" | tr ':' '\n' | grep -c '[0-9]') ))
+  if (( NSEEN < NWIN )); then
+    warn "covered $NSEEN of the $NWIN windows; $(( NWIN - NSEEN )) were never tuned. A segment costs about twice its own length in wall time at this rate, and --total counts wall time: raise --total or lower --segment"
+  else
+    say "covered all $NWIN windows of the band"
+  fi
+fi
 say "finished $(date +%H:%M:%S). events in $EVENTS"

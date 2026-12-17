@@ -59,6 +59,12 @@ by the time of their first sample.
 
 ## Bands
 
+A band wider than the radio sees at one tuning is swept: the tuner moves
+across it, one window a segment, and the run says at the end which windows it
+covered. A segment costs more wall time than its own length at a high sample
+rate, and `--total` counts wall time, so a whole sweep needs a `--total` of
+roughly windows x `--segment` x 2.
+
 ```
 --band air             118 - 138 MHz   AM    air traffic
 --band 145             144 - 146 MHz   NFM   amateur, also '2m'

@@ -103,6 +103,9 @@ def frame_samples(rate, frame_ms):
     return max(n, NFFT * 2)
 
 
+warn_dropped = [None]
+
+
 def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=(), only=()):
     """Map each channel onto the FFT bins that fall inside it.
 
@@ -137,6 +140,13 @@ def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=(), only=(
     keep = [i for i, s in enumerate(spans) if len(s)]
     if not keep:
         raise SystemExit("no channel of the requested range falls inside the tuned band")
+    if len(keep) < len(wanted):
+        # Channels outside the tuned window used to be dropped without a word,
+        # so asking for a band wider than the radio sees at once watched a
+        # slice of it and reported nothing about the rest. Whoever asked for
+        # 70 MHz should hear that they are getting 18.
+        warn_dropped[0] = (len(wanted) - len(keep), len(wanted),
+                           float(wanted[keep[0]]), float(wanted[keep[-1]]))
     chans = wanted[keep]
     spans = [spans[i] for i in keep]
     starts = np.array([s[0] for s in spans])
@@ -462,6 +472,14 @@ def main(argv=None):
     chans, starts, ends = build_channels(
         center, rate, args.low, args.high, args.step, args.halfbw, excluded, only)
     nch = len(chans)
+    if warn_dropped[0] and not args.quiet:
+        n, total, got_lo, got_hi = warn_dropped[0]
+        print(dashboard.line("warn",
+              "%d of %d channels asked for are outside the %.0f MHz the radio "
+              "sees at this tuning and are NOT being watched. Watching "
+              "%.4f to %.4f MHz. Use a band this wide with the launcher, which "
+              "sweeps across it, or tune to one slice at a time"
+              % (n, total, rate / 1e6, got_lo / 1e6, got_hi / 1e6)), flush=True)
     if excluded and not args.quiet:
         print(dashboard.line("info", "ignoring %s MHz"
                             % ", ".join("%.4f" % (x / 1e6) for x in excluded)),
