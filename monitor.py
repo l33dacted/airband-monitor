@@ -57,7 +57,8 @@ def grid_offset_centre(lo, hi, step):
 def _toggle(speaker, directory):
     """Start or stop a recording, and say which on the log."""
     now = speaker.record_toggle(directory)
-    print("  recording %s" % ("started" if now else "stopped"), flush=True)
+    print(dashboard.line("rec", "recording %s" % ("started" if now else "stopped")),
+          flush=True)
 
 
 def frame_samples(rate, frame_ms):
@@ -349,6 +350,9 @@ def main(argv=None):
     p.add_argument("--quiet", action="store_true", help="suppress progress lines")
     args = p.parse_args(argv)
 
+    # Before anything is printed: a log file should stay a log file.
+    dashboard.use_colour(sys.stdout.isatty())
+
     if args.list_audio_devices:
         import audiolib
         devs = audiolib.output_devices()
@@ -373,7 +377,8 @@ def main(argv=None):
         center, rate, args.low, args.high, args.step, args.halfbw, excluded, only)
     nch = len(chans)
     if excluded and not args.quiet:
-        print("ignoring %s MHz" % ", ".join("%.4f" % (x / 1e6) for x in excluded),
+        print(dashboard.line("info", "ignoring %s MHz"
+                            % ", ".join("%.4f" % (x / 1e6) for x in excluded)),
               flush=True)
     # The contrast test asks whether a channel stands above its neighbours. On
     # a handful of channels there are no neighbours to speak of, the median of
@@ -382,16 +387,19 @@ def main(argv=None):
     # the rolling baseline still rejects anything that is steady.
     use_contrast = nch >= 5
     if only and not args.quiet:
-        print("watching only %s MHz" % ", ".join("%.4f" % (c / 1e6) for c in chans),
+        print(dashboard.line("info", "watching only %s MHz"
+                             % ", ".join("%.4f" % (c / 1e6) for c in chans)),
               flush=True)
         if not use_contrast:
-            print("  (%d channel%s, so the neighbour-contrast test is off)"
-                  % (nch, "" if nch == 1 else "s"), flush=True)
+            print(dashboard.line("info", "%d channel%s, so the neighbour-"
+                                 "contrast test is off"
+                                 % (nch, "" if nch == 1 else "s"), cont=True),
+                  flush=True)
 
     if not args.quiet:
-        print("frame %d samples, %.0f ms, %.1f MiB"
-              % (CHUNK, 1000.0 * CHUNK / rate, CHUNK * in_bytes / 1048576.0),
-              flush=True)
+        print(dashboard.line("info", "frame %d samples, %.0f ms, %.1f MiB"
+                             % (CHUNK, CHUNK * 1000.0 / rate,
+                                CHUNK * in_bytes / 1048576.0)), flush=True)
 
     win = np.hanning(NFFT)
     offs = (np.linspace(0, CHUNK - NFFT, WINDOWS).astype(np.int64)) * 2
@@ -400,8 +408,10 @@ def main(argv=None):
     active, events = {}, []
     injector = parse_inject(args.inject) if args.inject else None
     if injector and not args.quiet:
-        print("injecting %.4f MHz at %.1f dBFS, %.0f s on every %.0f"
-              % (injector[0] / 1e6, injector[1], injector[3], injector[2]), flush=True)
+        print(dashboard.line("info", "injecting %.4f MHz at %.1f dBFS, %.0f s "
+                             "on every %.0f"
+                             % (injector[0] / 1e6, injector[1],
+                                injector[3], injector[2])), flush=True)
 
     ring = deque(maxlen=args.pre_frames)
     writer = CaptureWriter(args.capture_queue
@@ -440,10 +450,12 @@ def main(argv=None):
         except ValueError as exc:
             raise SystemExit("--audio-rate %d: %s" % (args.audio_rate, exc))
         if not args.quiet:
-            print("audio on: %s, squelch opens on a detection and hangs %.1f s"
-                  % ("%.4f MHz" % (float(chans[sel]) / 1e6) if nch == 1
-                     else "following whichever channel transmits",
-                     args.audio_hang), flush=True)
+            print(dashboard.line("info", "audio on: %s, squelch opens on a "
+                                 "detection and hangs %.1f s"
+                                 % ("%.4f MHz" % (float(chans[sel]) / 1e6)
+                                    if nch == 1 else
+                                    "following whichever channel transmits",
+                                    args.audio_hang)), flush=True)
 
     device_name = ""
     if args.audio and args.audio_device is not None and not args.audio_cmd:
@@ -487,7 +499,8 @@ def main(argv=None):
     if not args.quiet and not args.no_dashboard and not dash.enabled and dash.why:
         # Falling back to plain logging is reasonable; doing it without a word
         # is not, because the panel simply appears to be broken.
-        print("no panel: %s. Logging instead." % dash.why, flush=True)
+        print(dashboard.line("info", "no panel: %s, so this is the log" % dash.why),
+              flush=True)
     tuned = ("%.4f MHz" % (float(chans[0]) / 1e6) if nch == 1
              else "%d channels, %.3f-%.3f MHz"
                   % (nch, float(chans[0]) / 1e6, float(chans[-1]) / 1e6))
@@ -505,6 +518,10 @@ def main(argv=None):
                        else "[ctrl-c] stop")),
     }
     snr_hist = deque(maxlen=300)
+    # How many transmissions each channel has carried this run. Over a band
+    # this is the summary that matters: eight hundred channels, and the few
+    # that are ever used are what someone would want to tune to next.
+    tally = {}
 
     mark_frame = mark_wall = 0.0
     t0 = wall0 = time.time()
@@ -521,7 +538,7 @@ def main(argv=None):
             writer.finish()
             capturing = False
             if not args.quiet:
-                print("   capture written: %s" % cap_name, flush=True)
+                print(dashboard.line("capture", "written  %s" % cap_name), flush=True)
 
     try:
         while frame < target:
@@ -634,10 +651,11 @@ def main(argv=None):
                             events.append(ev)
                             fo.write(json.dumps(ev) + "\n")
                             fo.flush()
+                            tally[ev["mhz"]] = tally.get(ev["mhz"], 0) + 1
                             state["last"] = ("%s  %.4f MHz  %.2f s  %.1f dB"
                                              % (ev["clock"], ev["mhz"], ev["dur"], ev["snr"]))
                             if not args.quiet:
-                                print("  %s" % state["last"], flush=True)
+                                print(dashboard.line("event", state["last"]), flush=True)
 
                 ripe = [c for c in hot if c in active and active[c][2] + 1 == hold_for]
                 if ripe and not capturing and not args.no_capture and ncap < args.max_captures:
@@ -655,8 +673,10 @@ def main(argv=None):
                         cap_name, channel_hz=float(chans[c0]), center_hz=center,
                         sample_rate=rate, started_at=time.time(), tool="airband monitor")
                     if not args.quiet:
-                        print("   capture started: %.4f MHz at t=%.1f s"
-                              % (float(chans[c0]) / 1e6, frame * CHUNK / rate), flush=True)
+                        print(dashboard.line("capture", "started  %.4f MHz "
+                                             "at t=%.1f s"
+                                             % (chans[c] / 1e6, t_now)),
+                              flush=True)
 
                 for c in hot:
                     if c in active:
@@ -691,6 +711,8 @@ def main(argv=None):
                     live = float(last_snr.max())
                 snr_hist.append(live)
                 state.update(
+                    busy=sorted(tally.items(), key=lambda kv: (-kv[1], kv[0])),
+                    live=[round(float(chans[i]) / 1e6, 4) for i in sorted(hot)],
                     spectrum=(last_snr if nch > 1 else None),
                     snr_hist=(None if nch > 1 else snr_hist),
                     hist_seconds=len(snr_hist) * CHUNK / rate,
@@ -729,17 +751,19 @@ def main(argv=None):
                 now_x = (received - mark_frame) / span if span > 0 else 0.0
                 mark_frame, mark_wall = received, elapsed
                 if not args.quiet:
-                    print("  %5.0fs received / %5.0fs elapsed (%.2fx now, %.2fx avg)  "
-                          "events %d  impulse frames %d  clipped %d"
+                    print(dashboard.line("info",
+                          "%.0fs in %.0fs \u00b7 %.2fx now, %.2fx avg \u00b7 "
+                          "%d event%s \u00b7 %d impulse \u00b7 %d clipped"
                           % (received, elapsed, now_x, received / elapsed,
-                             len(events), impulses, clipped), flush=True)
+                             len(events), "" if len(events) == 1 else "s",
+                             impulses, clipped)), flush=True)
                 if frame > 285 and now_x < 0.5:
-                    print("  warning: %.2fx realtime over the last %.0f s, so the "
-                          "band went unwatched for most of it" % (now_x, span),
-                          flush=True)
+                    print(dashboard.line("warn", "%.2fx realtime over the last "
+                          "%.0f s, so the band went unwatched for most of it"
+                          % (now_x, span)), flush=True)
     except (EOFError, KeyboardInterrupt) as exc:
         if not args.quiet:
-            print("stopped: %s" % exc, flush=True)
+            print(dashboard.line("info", "stopped: %s" % exc), flush=True)
     finally:
         for c, (start, best, held) in active.items():
             if held >= args.min_frames:
@@ -760,24 +784,30 @@ def main(argv=None):
         if speaker is not None:
             speaker.stop()
             if speaker.failed:
-                print("audio stopped: %s" % speaker.failed, flush=True)
+                print(dashboard.line("error", "audio stopped: %s" % speaker.failed), flush=True)
             if speaker.dropped:
-                print("  warning: dropped %d audio block(s); the player could "
-                      "not keep up" % speaker.dropped, flush=True)
+                print(dashboard.line("warn", "dropped %d audio block%s; the "
+                      "player could not keep up"
+                      % (speaker.dropped, "" if speaker.dropped == 1 else "s")),
+                      flush=True)
         fo.close()
         if args.source != "-":
             src.close()
         elapsed = max(time.time() - t0, 1e-3)
         if writer.failed:
-            print("capture writing failed: %s" % writer.failed, flush=True)
+            print(dashboard.line("error", "capture writing failed: %s" % writer.failed),
+              flush=True)
         if writer.dropped:
-            print("  warning: the disk could not keep up: dropped %d capture "
-                  "blocks and deleted %d incomplete recording(s)"
-                  % (writer.dropped, writer.discarded), flush=True)
-        print("done. %d frames (%.0fs received in %.0fs, %.2fx), %d events, "
-              "%d impulse frames, %d clipped"
-              % (frame, frame * CHUNK / rate, elapsed, frame * CHUNK / rate / elapsed,
-                 len(events), impulses, clipped), flush=True)
+            print(dashboard.line("warn", "the disk could not keep up: dropped %d "
+                  "capture blocks and deleted %d incomplete recording%s"
+                  % (writer.dropped, writer.discarded,
+                     "" if writer.discarded == 1 else "s")), flush=True)
+        print(dashboard.rule("%d event%s in %.0fs \u00b7 %.2fx \u00b7 "
+                             "%d impulse \u00b7 %d clipped"
+                             % (len(events), "" if len(events) == 1 else "s",
+                                frame * CHUNK / rate,
+                                frame * CHUNK / rate / max(elapsed, 1e-9),
+                                impulses, clipped)), flush=True)
     return 0
 
 

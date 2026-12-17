@@ -37,6 +37,14 @@ LISTEN=0
 RATE_SET=0; [[ -n $RATE ]] && RATE_SET=1
 CENTER_SET=0; [[ -n $CENTER ]] && CENTER_SET=1
 
+# The same gutter monitor.py uses, so the two read as one log: "." for things
+# said once, "!" for a warning, and a blank mark for a line that continues the
+# one above it.
+say()  { if [[ -t 1 ]]; then printf ' \033[2m\u00b7\033[0m %s\n' "$*"; else printf ' . %s\n' "$*"; fi }
+more() { printf '   %s\n' "$*" }
+warn() { if [[ -t 1 ]]; then printf ' \033[33m!\033[0m \033[33m%s\033[0m\n' "$*" >&2
+         else printf ' ! %s\n' "$*" >&2; fi }
+
 usage() {
   cat <<'USAGE'
 usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
@@ -122,7 +130,7 @@ case $RADIO in
       echo "  --radio bladerf|hackrf  to see why that one is not answering." >&2
       exit 1
     fi
-    echo "radio: $RADIO (found by probing)" ;;
+    say "radio: $RADIO (found by probing)" ;;
   bladerf)
     command -v bladeRF-cli >/dev/null || { echo "bladeRF-cli not found in PATH" >&2; exit 1; }
     bladeRF-cli -p >/dev/null 2>&1 || { echo "no bladeRF found; is it plugged in and free?" >&2; exit 1; } ;;
@@ -151,10 +159,10 @@ if (( ! RATE_SET )); then
     # falling behind, which is heard as gaps rather than seen as a number.
     RATE=2000000
     if [[ $RADIO == hackrf ]]; then
-      echo "rate: 2 MSPS, which is what one channel needs and what USB 2.0 carries"
+      say "rate: 2 MSPS, which is what one channel needs and what USB 2.0 carries"
     else
-      echo "rate: 2 MSPS, which is what one channel needs. Pass --rate 20000000"
-      echo "      to watch the whole band while listening to this one."
+      say "rate: 2 MSPS, which is what one channel needs. Pass --rate 20000000"
+      more "to watch the whole band while listening to this one."
     fi
   else
     RATE=20000000
@@ -169,8 +177,8 @@ if (( ! CENTER_SET )); then
     CENTER=$(( LOW + (((HIGH - LOW) / 2 + STEP / 2) / STEP) * STEP + STEP / 2 ))
   elif (( SINGLE )); then
     CENTER=$(printf '%.0f' $(( ONLY * 1000000 + STEP / 2.0 )))
-    echo "centre: ${CENTER} Hz, half a channel above ${ONLY} MHz, because the"
-    echo "        whole band does not fit in ${RATE} Hz"
+    say "centre: ${CENTER} Hz, half a channel above ${ONLY} MHz, because the"
+    more "whole band does not fit in ${RATE} Hz"
   else
     echo "the band is $((SPAN/1000000)) MHz wide and the rate is $((RATE/1000000)) MHz," >&2
     echo "so most of it would go unwatched. Raise --rate, or name one channel" >&2
@@ -228,18 +236,18 @@ if [[ $RADIO == bladerf ]]; then
   BIAS_BEFORE=$(bladeRF-cli -e "print biastee" 2>/dev/null \
     | sed -n 's/^[[:space:]]*Bias Tee (\([^)]*\)): *\(.*\)$/\1 \2/p')
   if [[ -n $BIAS_BEFORE ]]; then
-    echo "bias tee before the run:"
-    print -r -- "$BIAS_BEFORE" | sed 's/^/  /'
+    say "bias tee before the run:"
+    print -r -- "$BIAS_BEFORE" | while read -r ch st; do more "$ch $st"; done
     # ${x:l} rather than a (#i) glob: emulate -L zsh leaves extended_glob off,
     # and without it (#i) is matched as literal text, so every test silently
     # fails and the warning below never appears.
     print -r -- "$BIAS_BEFORE" | while read -r ch st; do
       [[ ${ch:l} == tx* && ${st:l} == enabled ]] && \
-        echo "  warning: $ch bias tee is on, which puts DC on a transmit port"
+        warn "$ch bias tee is on, which puts DC on a transmit port"
     done
     for ch in tx1 tx2; do bladeRF-cli -e "set biastee $ch off" >/dev/null 2>&1; done
   else
-    echo "bias tee state unavailable from this firmware; not changed"
+    say "bias tee state unavailable from this firmware; not changed"
   fi
 fi
 
@@ -282,11 +290,11 @@ else
                     "broadcast band below is intermodulating. Turn it off first."
 fi
 
-echo "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, format $FORMAT"
+say "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, format $FORMAT"
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
 RXLOG=${RXLOG:-$PWD/radio.log}
-MON_PID=""; RX_PID=""; STOP=0; CLEANED=0
+MON_PID=""; RX_PID=""; STOP=0; CLEANED=0; SHORT_FAILS=0; MON_RC=0
 cleanup() {
   (( CLEANED )) && return
   CLEANED=1
@@ -344,7 +352,19 @@ while :; do
   (( LEFT < 8 )) && break
   (( LEFT < SEGMENT )) && THIS=$LEFT || THIS=$SEGMENT
   SEG=$(( SEG + 1 ))
-  echo "--- segment $SEG, ${THIS}s, started $(date +%H:%M:%S) ---"
+  SEG_START=$(date +%s)
+  # Same gutter and rule as monitor.py's own lines, so the launcher's output
+  # and the monitor's read as one log rather than two programs taking turns.
+  if [[ -t 1 ]]; then
+    SEG_TXT="segment $SEG, ${THIS}s, started $(date +%H:%M:%S)"
+    SEG_W=$(( ${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} ))
+    (( SEG_W > 112 )) && SEG_W=112
+    SEG_PAD=$(( SEG_W - ${#SEG_TXT} - 5 )); (( SEG_PAD < 0 )) && SEG_PAD=0
+    printf ' \033[2m\u2500\033[0m \033[1m%s\033[0m \033[2m%s\033[0m\n' \
+           "$SEG_TXT" "$(printf '\u2500%.0s' {1..$SEG_PAD})"
+  else
+    echo "- segment $SEG, ${THIS}s, started $(date +%H:%M:%S)"
+  fi
 
   rm -f "$FIFO"; mkfifo "$FIFO"
   python3 "$HERE/monitor.py" "$FIFO" --seconds "$THIS" --events "$EVENTS" \
@@ -355,7 +375,21 @@ while :; do
   start_radio
 
   wait $MON_PID
+  MON_RC=$?
   (( STOP )) && break
+  # A segment that dies at once is not a radio that stopped, it is something
+  # wrong with the invocation, and restarting it ten times only buries the
+  # traceback that says what. Two in a row is enough to call it.
+  if (( MON_RC != 0 && $(date +%s) - SEG_START < 10 )); then
+    (( SHORT_FAILS++ ))
+    if (( SHORT_FAILS >= 2 )); then
+      echo "monitor.py exited at once twice (code $MON_RC); stopping." >&2
+      echo "  the output above it says why." >&2
+      STOP=1; break
+    fi
+  else
+    SHORT_FAILS=0
+  fi
   # SIGTERM first; a radio blocked writing to a FIFO whose reader has gone has
   # been seen to survive it, and a survivor holds the device so that every
   # later segment fails for want of one.
@@ -372,4 +406,4 @@ while :; do
   (( STOP )) && break
   sleep 2
 done
-echo "finished $(date +%H:%M:%S). events in $EVENTS"
+say "finished $(date +%H:%M:%S). events in $EVENTS"

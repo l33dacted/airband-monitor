@@ -83,6 +83,58 @@ def _fit(s, n):
     return "".join(out) + OFF
 
 
+# -- the log below the panel -------------------------------------------------
+#
+# The panel and the log are one object on the screen, so they are drawn in one
+# alphabet. Every line carries a two-column gutter saying what kind of line it
+# is, which lets the eye find the detections in a scroll of progress reports
+# without reading any of them.
+
+COLOUR = True
+
+KINDS = {
+    "info":    (DIM, "\u00b7"),      # setup, and anything said once
+    "event":   (GREEN, "\u25b8"),    # a detection
+    "capture": (CYAN, "\u25c6"),     # something written to disk
+    "rec":     (RED, "\u25cf"),      # recording started or stopped
+    "warn":    (YELLOW, "!"),
+    "error":   (RED, "\u2715"),
+    "head":    (BOLD, "\u2500"),     # a segment, or the end of one
+}
+
+
+def use_colour(on):
+    """Colour belongs on a terminal. A log file should stay a log file."""
+    global COLOUR
+    COLOUR = bool(on)
+
+
+def line(kind, text, cont=False):
+    """One log line: gutter, then the text.
+
+    `cont` marks a line that continues the one above, so a wrapped sentence or
+    a sub-point is indented under its parent instead of claiming a mark of its
+    own.
+    """
+    colour, mark = KINDS.get(kind, KINDS["info"])
+    if cont:
+        mark = " "
+    if not COLOUR:
+        return " %s %s" % (mark, text)
+    body = text if kind not in ("warn", "error") else colour + text + OFF
+    return " %s%s%s %s" % (colour, mark, OFF, body)
+
+
+def rule(text, width=None):
+    """A segment marker: the text, then a rule to the edge of the panel."""
+    width = width or min(max(shutil.get_terminal_size((80, 24)).columns, 40), 112)
+    pad = max(width - len(text) - 4, 0)
+    if not COLOUR:
+        return " %s %s %s" % (KINDS["head"][1], text, H * pad)
+    return (" %s%s%s %s%s %s%s" % (DIM, H, OFF, BOLD, text, OFF,
+                                   DIM + H * pad + OFF))
+
+
 def _field(label, value, width, lw=13):
     return _fit("%s%s%s : %s" % (DIM, label.rjust(lw), OFF, value), width)
 
@@ -140,6 +192,48 @@ def _spark(values, width, lo, hi, colour=None, mark=None):
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _tally(items, width, live=(), more=0):
+    """The busiest channels as one line: "119.7500 x14".
+
+    Watching 800 channels, the question is which of them carry anything, and
+    that is a short list however long the run. The ones transmitting right now
+    come first and are marked, because they are the only ones that could still
+    be listened to.
+
+    Returns (text, consumed). The caller needs the count: slicing the list by
+    a guess at how many fit drops whichever entries fell between the guess and
+    the width, and they disappear from the summary without trace.
+    """
+    if not items and not more:
+        return DIM + "nothing yet" + OFF, 0
+    live = set(live)
+    parts, used, took = [], 0, 0
+    for mhz, count in items:
+        txt = "%.4f x%d" % (mhz, count)
+        if parts and used + 2 + len(txt) > width:
+            break
+        used += (2 if parts else 0) + len(txt)
+        parts.append((GREEN + BOLD + txt + OFF) if mhz in live else txt)
+        took += 1
+    # Only what the caller says is left over, never what did not fit here:
+    # the caller is laying out several rows and decides which one carries the
+    # count. Adding it here put a tag on every row.
+    left = more
+    if left > 0:
+        tag = "+%d" % left
+        while parts and used + 2 + len(tag) > width:
+            # Drop a whole entry rather than let the count overrun the row,
+            # and count what was dropped so the number stays true.
+            dropped = parts.pop()
+            used -= len(ANSI.sub("", dropped)) + (2 if parts else 0)
+            took -= 1
+            left += 1
+            tag = "+%d" % left
+        if used + 2 + len(tag) <= width:
+            parts.append(DIM + tag + OFF)
+    return "  ".join(parts), took
 
 
 def _spark_rows(values, width, rows, lo, hi, colour=None, mark=None,
@@ -471,9 +565,12 @@ class Dashboard:
         # a whole band as one channel for the first few seconds.
         tr = self.trace_rows
         gut = 7 if inner > 50 else 0
-        if st.get("nch", 0) > 1:
+        band_mode = st.get("nch", 0) > 1
+        if band_mode:
             spec = spec if spec is not None else []
-            bandhdr = self._joinwide("band  %.3f - %.3f MHz" % (lo / 1e6, hi / 1e6),
+            nch = st.get("nch", 0)
+            bandhdr = self._joinwide("band  %.3f - %.3f MHz  (%d ch)"
+                                     % (lo / 1e6, hi / 1e6, nch),
                                      "%g dB opens the squelch" % thr)
             if len(spec):
                 bandrows = [self._full(r) for r in _spark_rows(
@@ -503,6 +600,40 @@ class Dashboard:
                 db, inner, tr, -40.0, 0.0, CYAN, -18.0, gut, "0dB", "-40")]
         else:
             audiorows = [self._full(DIM + "silent" + OFF)] * tr
+
+        # Across a whole band the audio trace describes one channel out of
+        # eight hundred, which is the least useful thing on the screen. What
+        # is wanted instead is which channels have carried anything at all.
+        if band_mode:
+            busy = list(st.get("busy") or [])
+            audiohdr = self._wide("busiest channels",
+                                  "%d of %d have carried anything"
+                                  % (len(busy), st.get("nch", 0)))
+            per = max(self.W - 4, 10)
+            live = st.get("live") or ()
+            # Fill row by row, and only the last row that has anything on it
+            # carries the overflow count: putting "+3" on the first row while
+            # the second lists those three is how a summary starts lying.
+            audiorows = []
+            rest = busy
+            for r in range(tr):
+                if not rest:
+                    # Blank, except the first row, which says so in words.
+                    audiorows.append(self._full(
+                        _tally([], per, live)[0] if r == 0 else ""))
+                    continue
+                if r == tr - 1:
+                    # The last row carries the count of whatever is left over.
+                    # Putting it on an earlier row while a later one lists those
+                    # same entries is how a summary starts lying, so it is only
+                    # ever written here.
+                    _, fits = _tally(rest, per, live)
+                    text, took = _tally(rest[:fits], per, live,
+                                        more=len(rest) - fits)
+                else:
+                    text, took = _tally(rest, per, live)
+                audiorows.append(self._full(text))
+                rest = rest[took:]
 
         last = _safe(st.get("last") or "", 100) or (DIM + "no detection yet" + OFF)
 
