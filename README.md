@@ -38,6 +38,12 @@ own, in MHz, wherever one appears.
 
 ## Requirements
 
+Written and run on macOS, on Apple silicon. Nothing here is deliberately tied
+to it: the detector, the capture path and `--listen` are NumPy, zsh and
+`ffplay`. The exception is choosing an output: `--device` and `--list-devices`
+go through ffmpeg's `audiotoolbox`, which is CoreAudio, so elsewhere they will
+find nothing and the system default is what plays. Only tested on macOS.
+
 * a bladeRF with `bladeRF-cli` on `PATH` (developed on a bladeRF 2.0 micro
   xA4), or a HackRF with `hackrf_transfer` on `PATH`
 * zsh, and Python 3.9 or newer
