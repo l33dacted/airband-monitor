@@ -15,9 +15,12 @@ set -u
 emulate -L zsh
 
 HERE="$(cd -P "$(dirname "$0")" && pwd)"
-LOW=${LOW:-118000000}
-HIGH=${HIGH:-137975000}
-STEP=${STEP:-25000}
+LOW=${LOW:-}
+HIGH=${HIGH:-}
+STEP=${STEP:-}
+MODE=${MODE:-am}
+MODE_SET=0
+BAND=""
 RATE=${RATE:-}
 TOTAL=${TOTAL:-3600}
 SEGMENT=${SEGMENT:-600}
@@ -66,8 +69,15 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
             sample rate. Narrowing it below the rate keeps out-of-band power
             off the converter, which is worth doing when one channel is being
             watched; widening it past the rate lets the edges alias.
+  --band    which band to watch, by frequency: air, 145, 435, marine, or any
+            frequency in MHz or Hz, alone (806, 806000000) or as a range
+            (806-812). --band list prints them. Everything but air is
+            narrowband FM and sets --mode for you.
+  --mode    am or nfm. am is the airband, nfm everything above it.
+  --low --high --step
+            the band plan in Hz, if --band does not have it.
   --audio-bw
-            width of the AM channel to demodulate, in Hz, the way a receiver
+            width of the channel to demodulate, in Hz, the way a receiver
             counts it. Default 7000. Airband voice carries almost nothing above
             2 kHz of audio, so 4000 throws away hiss and not speech.
   --device  play to this audio output; --list-devices prints the numbers
@@ -108,6 +118,27 @@ while (( $# )); do
     --events)  EVENTS=$2; shift 2 ;;
     --caps)    CAPS=$2; shift 2 ;;
     --only)    ONLY=$2; shift 2 ;;
+    --mode)    MODE=$2; MODE_SET=1; shift 2 ;;
+    --band)    BAND=$2
+               if [[ $BAND == list || $BAND == help ]]; then
+                 print -r -- "bands:"
+                 print -r -- "  --band air             118 - 138 MHz   AM    air traffic"
+                 print -r -- "  --band 145             144 - 146 MHz   NFM   amateur, also '2m'"
+                 print -r -- "  --band 435             430 - 440 MHz   NFM   amateur, also '70cm'"
+                 print -r -- "  --band marine          156 - 162 MHz   NFM   marine VHF"
+                 print -r -- ""
+                 print -r -- "  and any frequency, in MHz or in Hz, as one value or a range:"
+                 print -r -- "  --band 806             806 - 808 MHz   NFM   2 MHz from there"
+                 print -r -- "  --band 806000000       806 - 808 MHz   NFM   the same, in Hz"
+                 print -r -- "  --band 806-812         806 - 812 MHz   NFM   a range"
+                 print -r -- "  --band 806000000-812000000             NFM   the same, in Hz"
+                 print -r -- "  --band 433.5           433.5 - 435.5   NFM   decimals are fine"
+                 exit 0
+               fi
+               shift 2 ;;
+    --low)     LOW=$2; shift 2 ;;
+    --high)    HIGH=$2; shift 2 ;;
+    --step)    STEP=$2; shift 2 ;;
     --bandwidth) BW=$2; shift 2 ;;
     --audio-bw)  AMBW=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
@@ -163,6 +194,88 @@ esac
 # A HackRF at 20 MSPS moves 40 MB/s over USB 2.0, which is its practical
 # ceiling, so watching one channel there defaults to a rate that fits
 # comfortably instead. The bladeRF is USB 3.0 and has the headroom.
+# --- which band ------------------------------------------------------------
+# Named by the frequency, because that is the number on the chart and on the
+# radio. The wavelength names are what amateurs call these bands and are kept
+# as aliases, but nobody should have to know that 70cm means 430 MHz to use
+# this. A bare number is a frequency in MHz and means two megahertz from
+# there, which is the common case: something was seen on a scan and now it
+# needs listening to.
+# Either unit. Nothing this radio can tune is under a megahertz, so a number
+# that large is already hertz and a smaller one is megahertz. That means the
+# frequency can be pasted in whatever form it was read in, which is usually
+# hertz from a previous run's log and megahertz off a chart.
+tohz() {
+  if (( $1 >= 1000000 )); then printf '%.0f' "$1"
+  else printf '%.0f' "$(( $1 * 1000000 ))"; fi
+}
+
+band_table() {
+  print -r -- "  --band air             118 - 138 MHz   AM    air traffic"
+  print -r -- "  --band 145             144 - 146 MHz   NFM   amateur, also '2m'"
+  print -r -- "  --band 435             430 - 440 MHz   NFM   amateur, also '70cm'"
+  print -r -- "  --band marine          156 - 162 MHz   NFM   marine VHF"
+  print -r -- ""
+  print -r -- "  and any frequency, in MHz or in Hz, as one value or a range:"
+  print -r -- "  --band 806             806 - 808 MHz   NFM   2 MHz from there"
+  print -r -- "  --band 806000000       806 - 808 MHz   NFM   the same, in Hz"
+  print -r -- "  --band 806-812         806 - 812 MHz   NFM   a range"
+  print -r -- "  --band 806000000-812000000             NFM   the same, in Hz"
+  print -r -- "  --band 433.5           433.5 - 435.5   NFM   decimals are fine"
+}
+
+case $BAND in
+  ""|air)       : ;;
+  list|help)    print -r -- "bands:"; band_table; exit 0 ;;
+  marine)       LOW=${LOW:-156000000}; HIGH=${HIGH:-162025000}; STEP=${STEP:-25000}; MODE=nfm ;;
+  2m|145)       LOW=${LOW:-144000000}; HIGH=${HIGH:-145997500}; STEP=${STEP:-12500}; MODE=nfm ;;
+  70cm|435)     LOW=${LOW:-430000000}; HIGH=${HIGH:-439987500}; STEP=${STEP:-12500}; MODE=nfm ;;
+  <->|<->.<->)  MODE=nfm; STEP=${STEP:-12500}
+                LOW=${LOW:-$(tohz $BAND)}
+                HIGH=${HIGH:-$(( LOW + 2000000 - STEP ))} ;;
+  <->-<->|<->.<->-<->|<->-<->.<->|<->.<->-<->.<->)
+                MODE=nfm; STEP=${STEP:-12500}
+                LOW=${LOW:-$(tohz ${BAND%%-*})}
+                HIGH=${HIGH:-$(( $(tohz ${BAND##*-}) - STEP ))} ;;
+  *) print -u2 -- "unknown --band $BAND. These are the ones with names:"
+     band_table >&2
+     print -u2 -- "  or give --low, --high and --step in Hz."
+     exit 2 ;;
+esac
+# A range inside the airband is air traffic whatever its name, and air
+# traffic is AM. Naming the mode still wins: this only fills the gap.
+if (( ! MODE_SET )) && [[ -n $LOW ]] && (( LOW >= 118000000 && HIGH <= 137975000 )); then
+  MODE=am; STEP=${STEP:-25000}
+  say "118 to 138 MHz is the airband, so AM. Pass --mode nfm to override"
+fi
+case $MODE in
+  am)  LOW=${LOW:-118000000}; HIGH=${HIGH:-137975000}; STEP=${STEP:-25000} ;;
+  nfm) LOW=${LOW:-144000000}; HIGH=${HIGH:-145997500}; STEP=${STEP:-12500} ;;
+  *) print -u2 -- "--mode must be am or nfm"; exit 2 ;;
+esac
+# Below the radio's own floor nothing downstream can help, so stop here
+# rather than tune somewhere else and report that the channels are missing.
+if [[ $RADIO == bladerf ]] && (( LOW < 70000000 )); then
+  print -u2 -- "a bladeRF tunes down to 70 MHz. $(( LOW / 1000000 )) MHz is below that,"
+  print -u2 -- "so there is nothing this radio can do with it."
+  exit 2
+fi
+
+# Every --only has to be a channel of the band being watched. The monitor
+# checks this too, but it only gets to look after the radio has been found,
+# tuned and started, which is four seconds and a page of output before the
+# one line that matters. Both numbers are already here.
+if [[ -n $ONLY ]]; then
+  for f in ${(s:,:)ONLY}; do
+    fhz=$(tohz $f)
+    if (( fhz < LOW - STEP || fhz > HIGH + STEP )); then
+      print -u2 -- "--only $f MHz is not in the band being watched, $(( LOW / 1000000 )) to $(( HIGH / 1000000 )) MHz."
+      print -u2 -- "Either name a channel inside it, or move the band: --band $f"
+      exit 2
+    fi
+  done
+fi
+
 SINGLE=0
 [[ -n $ONLY && $ONLY != *,* ]] && SINGLE=1
 if (( ! RATE_SET )); then
@@ -179,7 +292,17 @@ if (( ! RATE_SET )); then
       more "to watch the whole band while listening to this one."
     fi
   else
+    # Enough to cover the band and no more. Twenty megasamples for two
+    # megahertz of amateur band is eight megabytes a frame spent on spectrum
+    # nobody is watching, and every frame has to be read, transformed and
+    # thrown away inside its own 105 ms whether it holds anything or not.
+    WANT=$(( HIGH - LOW + STEP ))
     RATE=20000000
+    for r in 2000000 4000000 8000000 10000000 20000000; do
+      if (( r >= WANT * 11 / 10 )); then RATE=$r; break; fi
+    done
+    (( RATE < 20000000 )) && \
+      say "rate: $(( RATE / 1000000 )) MSPS, enough for the $(( WANT / 1000 )) kHz asked for"
   fi
 fi
 
@@ -202,6 +325,12 @@ if (( ! CENTER_SET )); then
 fi
 
 EXTRA=(--format "$FORMAT" --radio-name "$RADIO")
+# The band plan and the modulation belong to every run, not only a listening
+# one: without them the monitor falls back to its own airband defaults, finds
+# that none of 118 to 138 MHz is inside whatever was tuned, and says so in a
+# line that reads like a tuning fault rather than a plan that never arrived.
+EXTRA+=(--low "$LOW" --high "$HIGH" --step "$STEP")
+[[ $MODE != am ]] && EXTRA+=(--mode "$MODE")
 [[ -n $ONLY ]] && EXTRA+=(--only "$ONLY")
 if (( LISTEN )); then
   # Segmenting restarts the stream on a timer, because bladeRF-cli has been
@@ -395,7 +524,13 @@ while :; do
   # Starting the radio costs about five seconds. A tail shorter than that is
   # mostly startup and the figures it prints say more about tuning than about
   # the air, so stop instead of collecting it.
-  (( LEFT < 8 )) && break
+  if (( LEFT < 8 )); then
+    # Less than this is not worth starting: the baseline alone takes six
+    # seconds. Said out loud only when nothing ran at all, because otherwise
+    # it is just the tail of a long run being tidied away.
+    (( SEG == 0 )) && warn "--total $TOTAL is under the 8 s it takes to start; nothing ran"
+    break
+  fi
   (( LEFT < SEGMENT )) && THIS=$LEFT || THIS=$SEGMENT
   SEG=$(( SEG + 1 ))
   SEG_START=$(date +%s)

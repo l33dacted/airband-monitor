@@ -146,6 +146,16 @@ class ChannelDemod:
             first = (-self._n2) % self.fine
             self._n2 += len(y)
             y = y[first::self.fine]
+        return self._detect(y)
+
+    def _detect(self, y):
+        """The channel, demodulated. Overridden for other modes.
+
+        Everything above this point is mode-independent: selecting a channel
+        out of a wide stream and carrying the mixer phase and filter memory
+        across block boundaries is the same work whatever is riding on the
+        carrier. Only this last step knows what modulation it is looking at.
+        """
         # AM: the envelope is the magnitude, so a residual carrier offset of a
         # few hundred Hz does not matter and no carrier recovery is needed.
         return np.abs(y).astype(np.float32)

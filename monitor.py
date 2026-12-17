@@ -35,6 +35,12 @@ import control
 import dashboard
 import iqlib
 
+MODE_DEFAULTS = {
+    #        channel    integrated   audio out   demodulated
+    "am":  {"step": 25e3,  "halfbw": 3.5e3, "audio_rate": 16000, "audio_bw": 7000.0},
+    "nfm": {"step": 12.5e3, "halfbw": 6.25e3, "audio_rate": 25000, "audio_bw": 12500.0},
+}
+
 NFFT = 8192              # 2441 Hz bins at 20 MSPS
 WINDOWS = 24             # FFTs averaged per frame
 FRAME_MS = 105.0         # a frame of this length, whatever the sample rate
@@ -79,11 +85,10 @@ def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=(), only=(
     """Map each channel onto the FFT bins that fall inside it.
 
     exclude drops channels outright. A local interferer transmits whenever it
-    is powered rather than when an aircraft talks, so it is detected again and
-    again: one carrier 6.6 kHz off the 25 kHz grid produced 90 percent of a
-    run's events and took captures that belonged to real traffic. No measure
-    in the detector separates it from a signal, because by those measures it
-    is one. Naming it is the way past it.
+    is powered rather than when someone talks, so it is detected over and
+    over, and it can take most of a run's events and most of its captures. No
+    measure in the detector separates it from a signal, because by every
+    measure the detector has, it is one. Naming it is the way past it.
     """
     freqs = np.fft.fftshift(np.fft.fftfreq(NFFT, 1.0 / sample_rate)) + center
     wanted = np.arange(lo, hi + 1, step)
@@ -91,7 +96,18 @@ def build_channels(center, sample_rate, lo, hi, step, halfbw, exclude=(), only=(
         wanted = wanted[np.abs(wanted - bad) > step / 2]
     if only:
         # Snap to the grid rather than demand an exact match, so a channel can
-        # be named the way it is written on a chart.
+        # be named the way it is written on a chart. Snapping only makes sense
+        # within a channel of the grid, though: asked for one that is nowhere
+        # near it, the nearest is not what was meant, and saying so here is
+        # the difference between an answer and a puzzle two screens later.
+        far = [f for f in only if np.min(np.abs(wanted - f)) > step]
+        if far:
+            raise SystemExit(
+                "--only %s is outside the band being watched, %.4f to %.4f MHz.\n"
+                "Either name a channel inside it, or move the band with "
+                "--low and --high." % (
+                    ", ".join("%.4f MHz" % (f / 1e6) for f in far),
+                    lo / 1e6, hi / 1e6))
         wanted = wanted[sorted({int(np.argmin(np.abs(wanted - f))) for f in only})]
     if not len(wanted):
         raise SystemExit("every channel of the requested range was excluded")
@@ -259,10 +275,16 @@ def main(argv=None):
                          "offset from the grid so the DC spike lands between two "
                          "channels rather than inside one")
     rf.add_argument("--sample-rate", type=float, default=20e6, help="sample rate in Hz")
+    rf.add_argument("--mode", choices=("am", "nfm"), default="am",
+                    help="how the channel is modulated. am for the airband, "
+                         "nfm for the amateur, marine and business bands above "
+                         "it. The detector is the same either way: it measures "
+                         "power against each channel's own baseline, which a "
+                         "carrier raises whatever rides on it")
     rf.add_argument("--low", type=float, default=118e6, help="first channel in Hz")
     rf.add_argument("--high", type=float, default=137.975e6, help="last channel in Hz")
-    rf.add_argument("--step", type=float, default=25e3, help="channel spacing in Hz")
-    rf.add_argument("--halfbw", type=float, default=3.5e3,
+    rf.add_argument("--step", type=float, help="channel spacing in Hz")
+    rf.add_argument("--halfbw", type=float,
                     help="half width integrated per channel, in Hz")
     rf.add_argument("--only", default="", metavar="MHZ[,MHZ...]",
                     help="watch only these channels, snapped to the grid. One "
@@ -299,17 +321,29 @@ def main(argv=None):
     aud = p.add_argument_group("audio")
     aud.add_argument("--audio", action="store_true",
                      help="play the channel that is transmitting, silent otherwise")
-    aud.add_argument("--audio-rate", type=int, default=16000,
+    aud.add_argument("--audio-rate", type=int,
                      help="audio sample rate in Hz; must divide the sample rate")
     aud.add_argument("--audio-hang", type=float, default=0.8, metavar="SECONDS",
                      help="how long the squelch stays open after a transmission "
                           "ends, so that a pause mid-sentence does not cut it off")
-    aud.add_argument("--audio-bw", type=float, default=7000.0, metavar="HZ",
+    aud.add_argument("--audio-bw", type=float, metavar="HZ",
                      help="width of the AM channel to demodulate, counted the "
                           "way a receiver counts it: the whole channel, not the "
                           "distance from its centre. An airband voice channel "
                           "carries almost nothing above 2 kHz of audio, so "
                           "narrowing this throws away hiss and not speech")
+    aud.add_argument("--deviation", type=float, default=2500.0, metavar="HZ",
+                     help="nfm only: the deviation a full-scale signal has. "
+                          "2500 for 12.5 kHz channels, 5000 for 25 kHz")
+    aud.add_argument("--squelch", type=float, default=0.35, metavar="FRAC",
+                     help="nfm only: how much hiss above the speech is still "
+                          "a signal, 0 to 1. An FM discriminator with no "
+                          "carrier under it plays full scale noise, so this "
+                          "mutes on the hiss rather than on the carrier. "
+                          "A carrier typically reads under 0.15 and an empty "
+                          "channel around 0.6")
+    aud.add_argument("--no-deemphasis", action="store_true",
+                     help="nfm only: do not undo the 750 us pre-emphasis")
     aud.add_argument("--audio-gain", type=float, default=1.0,
                      help="multiplies the level after the automatic gain")
     aud.add_argument("--audio-cmd", metavar="CMD",
@@ -327,9 +361,12 @@ def main(argv=None):
     aud.add_argument("--record-preroll", type=float, default=10.0, metavar="SECONDS",
                      help="audio held in memory so that starting a recording "
                           "also keeps what has just been heard")
-    p.add_argument("--inject", metavar="MHZ:dBFS:PERIOD:ON",
-                   help="add a synthetic AM signal to test the detector, "
-                        "for example xxx.xxx:-55:25:4")
+    p.add_argument("--inject", metavar="MHZ:dBFS:PERIOD:ON", action="append",
+                   help="add a synthetic signal to test the detector, for "
+                        "example xxx.xxx:-55:25:4. Repeat it to put several "
+                        "on the air at once, which is how to see whether the "
+                        "detector picks the right channels out of the whole "
+                        "band on its own")
     cap.add_argument("--capture-after", type=int, default=0, metavar="FRAMES",
                      help="frames a detection must hold before it claims a capture, "
                           "so that long transmissions outrank short artefacts; 0 "
@@ -355,6 +392,15 @@ def main(argv=None):
                         "what a pipe or a log file wants")
     p.add_argument("--quiet", action="store_true", help="suppress progress lines")
     args = p.parse_args(argv)
+
+    # What each mode wants, where the command line did not say. NFM is wider
+    # at every stage: 12.5 kHz of channel against 25, an audio rate whose
+    # Nyquist leaves room above the speech for the squelch to hear the hiss,
+    # and an IF wide enough to pass the whole signal, which is wider than
+    # what modulates it.
+    for name, value in MODE_DEFAULTS[args.mode].items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
 
     # Before anything is printed: a log file should stay a log file.
     dashboard.use_colour(sys.stdout.isatty())
@@ -412,12 +458,13 @@ def main(argv=None):
     hist = np.zeros((args.baseline_frames, nch), dtype=np.float32)
     hp = nfilled = 0
     active, events = {}, []
-    injector = parse_inject(args.inject) if args.inject else None
-    if injector and not args.quiet:
-        print(dashboard.line("info", "injecting %.4f MHz at %.1f dBFS, %.0f s "
-                             "on every %.0f"
-                             % (injector[0] / 1e6, injector[1],
-                                injector[3], injector[2])), flush=True)
+    injectors = [parse_inject(t) for t in (args.inject or ())]
+    if injectors and not args.quiet:
+        for one in injectors:
+            print(dashboard.line("info", "injecting %.4f MHz at %.1f dBFS, %.0f s "
+                                 "on every %.0f"
+                                 % (one[0] / 1e6, one[1], one[3], one[2])),
+                  flush=True)
 
     ring = deque(maxlen=args.pre_frames)
     writer = CaptureWriter(args.capture_queue
@@ -447,7 +494,19 @@ def main(argv=None):
     if args.audio:
         import audiolib
         try:
-            speaker = audiolib.Speaker(
+            # The detector does not care what modulation it is listening
+            # to: it measures power per channel against that channel's own
+            # baseline, which a carrier raises whatever is riding on it. Only
+            # the audio differs, so only this is chosen by mode.
+            if args.mode == "nfm":
+                import fmlib
+                fmlib.FMSpeaker.DEVIATION = args.deviation
+                fmlib.FMSpeaker.SQUELCH = args.squelch
+                fmlib.FMSpeaker.DEEMPHASIS = not args.no_deemphasis
+                maker = fmlib.FMSpeaker
+            else:
+                maker = audiolib.Speaker
+            speaker = maker(
                 float(chans[sel]) - center, rate, args.audio_rate,
                 hang_s=args.audio_hang, gain=args.audio_gain,
                 cmd=args.audio_cmd, wav_path=args.audio_wav,
@@ -583,11 +642,12 @@ def main(argv=None):
                 # code paths. What it cannot put back is resolution: a capture
                 # from 8-bit input is 16-bit wide and 8 bits deep.
                 raw = raw.astype(np.int16) * S8_SCALE
-            if injector:
+            if injectors:
                 # The injected samples must reach the capture as well, or the
                 # capture path has no self-test of its own: a bug in it could
                 # then only be found by writing a separate one.
-                raw = inject(raw, injector, frame, center, rate, CHUNK)
+                for one in injectors:
+                    raw = inject(raw, one, frame, center, rate, CHUNK)
 
             block = raw.tobytes()
             if capturing:
