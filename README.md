@@ -333,7 +333,7 @@ be. A floor measured on a HackRF this way is optimistic.
 |:--|:--|:--|
 | ctrl-c does not stop it | Fixed. A trap that only cleaned up used to return to the loop, which started the next segment. | Update. One ctrl-c now ends the run and exits 130. |
 | `done.` mid-listen, then it starts again | The stream is restarted on a timer to survive `bladeRF-cli` exiting silently on a long unattended run. | `--listen` no longer segments; pass `--segment` to get it back. |
-| No panel, only log lines | The window is under 78 columns or 16 rows, or the output is piped. | It says which on the first line. Widen the window; the panel drops its traces to fit a short one. |
+| No panel, only log lines | The window is under 78 columns or 16 rows, or the output is piped. | It says which on the first line. Widen the window: the panel has five heights and drops its traces to fit a short one. |
 | Wrong device, or an index that is an input | The one numbering covers inputs and outputs. | It refuses before the run and names the indexes that are outputs. |
 | Panel, but nothing audible | The player exited. | The squelch field reads `PLAYER STOPPED` with the reason beside it. Usually ffmpeg is missing: `brew install ffmpeg`. |
 | `radio produced no samples within 30 s` | `bladeRF-cli` did not start, or quit during setup | read `bladerf-cli.log` |

@@ -97,9 +97,20 @@ def _ms(seconds):
 
 
 def _bar(frac, width):
+    """A meter drawn in the same alphabet as the traces beneath it.
+
+    The eighth-blocks give the bar a fractional last cell, so a slow change
+    moves something instead of waiting to cross a whole column.
+    """
     frac = 0.0 if frac != frac else max(0.0, min(1.0, frac))
-    n = int(round(frac * width))
-    return "#" * n + "." * (width - n)
+    exact = frac * width
+    whole = int(exact)
+    part = int((exact - whole) * 8)
+    out = "\u2588" * whole
+    if whole < width and part:
+        out += BLOCKS[part]
+        whole += 1
+    return out + DIM + "\u2591" * (width - whole) + OFF
 
 
 def _spark(values, width, lo, hi, colour=None, mark=None):
@@ -129,6 +140,56 @@ def _spark(values, width, lo, hi, colour=None, mark=None):
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _spark_rows(values, width, rows, lo, hi, colour=None, mark=None,
+                gutter=0, label_hi="", label_lo=""):
+    """A trace `rows` cells tall: `rows * 8` steps instead of 8.
+
+    One row of blocks has eight levels, which over a 25 dB scale is a step of
+    about 3 dB: the whole detection threshold fits inside one block, so a
+    signal either shows or does not. Stacking rows multiplies the resolution
+    without changing the data, and the shape of a transmission becomes
+    readable rather than merely present.
+
+    Returned top row first. `gutter` reserves columns on the left for the
+    scale, which is what makes the extra height mean anything.
+    """
+    rows = max(1, rows)
+    plot = max(width - gutter, 1)
+    per = len(BLOCKS) - 1
+    steps = rows * per
+    span = max(hi - lo, 1e-9)
+    n = len(values)
+    cols = []
+    for i in range(plot):
+        if not n:
+            cols.append(0)
+            continue
+        a = i * n // plot
+        b = max((i + 1) * n // plot, a + 1)
+        chunk = [x for x in values[a:b] if x == x]
+        v = max(chunk) if chunk else lo
+        cols.append(max(0, min(steps, int(round((v - lo) / span * steps)))))
+    mk = None
+    if mark is not None:
+        mk = max(0, min(steps, int(round((mark - lo) / span * steps))))
+    out = []
+    for r in range(rows):                        # r = 0 is the top row
+        floor = (rows - 1 - r) * per
+        body = "".join(BLOCKS[max(0, min(per, k - floor))] for k in cols)
+        if colour:
+            body = colour + body + OFF
+        if gutter:
+            tag = label_hi if r == 0 else (label_lo if r == rows - 1 else "")
+            # A tick where the threshold falls, so the height can be read
+            # against the one number that decides whether audio is let out.
+            edge = "\u2524" if (mk is not None and floor < mk <= floor + per) else "\u00b7"
+            out.append(DIM + ("%*s" % (max(gutter - 2, 0), tag))[:max(gutter - 2, 0)]
+                       + edge + OFF + " " + body)
+        else:
+            out.append(body)
+    return out
 
 
 def _time_axis(span_s, width, every=13):
@@ -166,10 +227,11 @@ def _axis(lo_hz, hi_hz, width, every=11):
 class Dashboard:
     """Rewrites a panel in place above a scrolling log."""
 
-    HEIGHT = 17            # the full panel; _measure may choose a smaller one
-    FULL = 17              # with both traces
-    NO_LEVEL = 15          # without the audio level trace
-    NO_TRACES = 12         # without either
+    # (rows, trace_rows, traces): the panel in each size it will draw itself,
+    # tallest first. Only the traces grow, because everything else is one line
+    # of text that gains nothing from a second.
+    TIERS = ((21, 3, 2), (19, 2, 2), (17, 1, 2), (15, 1, 1), (12, 1, 0))
+    HEIGHT = 21
     MIN_COLS = 78
     RIGHT = 40
 
@@ -185,6 +247,7 @@ class Dashboard:
         if enabled and not self.enabled:
             self.why = "output is not a terminal"
         self.traces = 2
+        self.trace_rows = 1
         self.W = self.MIN_COLS
         self.R = self.RIGHT
         self.L = self.W - 3 - self.R
@@ -208,15 +271,14 @@ class Dashboard:
             self.why = ("the window is %d columns and the panel needs %d"
                         % (cols, self.MIN_COLS))
             return False
-        for height, traces in ((self.FULL, 2), (self.NO_LEVEL, 1),
-                               (self.NO_TRACES, 0)):
+        for height, trace_rows, traces in self.TIERS:
             if rows >= height + 4:
-                self.HEIGHT, self.traces = height, traces
+                self.HEIGHT, self.trace_rows, self.traces = height, trace_rows, traces
                 break
         else:
             self.enabled = False
             self.why = ("the window is %d rows and the smallest panel needs %d"
-                        % (rows, self.NO_TRACES + 4))
+                        % (rows, self.TIERS[-1][0] + 4))
             return False
         self._rows, self._cols = rows, cols
         self.W = max(self.MIN_COLS, min(cols, 112))
@@ -246,28 +308,28 @@ class Dashboard:
     # -- box pieces ----------------------------------------------------------
 
     def _top(self, left, right):
-        return (TL + self._cap(left, self.L) + TT
-                + self._cap(right, self.R) + TR)
+        return DIM + (TL + self._cap(left, self.L) + TT
+                      + self._cap(right, self.R) + TR) + OFF
 
     def _mid(self, left, right):
-        return (LT + self._cap(left, self.L) + (X if right else BT)
-                + self._cap(right, self.R) + RT)
+        return DIM + (LT + self._cap(left, self.L) + (X if right else BT)
+                      + self._cap(right, self.R) + RT) + OFF
 
     def _joinwide(self, title, note=""):
         """A full-width header that closes the two columns above it."""
         left = self._cap(title, self.L, "")
-        return LT + left + BT + self._cap("", self.R, note) + RT
+        return DIM + (LT + left + BT + self._cap("", self.R, note) + RT) + OFF
 
     def _wide(self, title, note=""):
-        return LT + self._cap(title, self.W - 2, note) + RT
+        return DIM + (LT + self._cap(title, self.W - 2, note) + RT) + OFF
 
     def _bot(self, note=""):
         inner = self.W - 2
         if note and len(note) + 6 <= inner:
             # 1 corner + fill + space + note + space + 3 rule + 1 corner
             fill = inner - len(note) - 5
-            return BL + H * fill + " " + note + " " + H * 3 + BR
-        return BL + H * inner + BR
+            return DIM + BL + H * fill + OFF + " " + note + " " + DIM + H * 3 + BR + OFF
+        return DIM + BL + H * inner + BR + OFF
 
     @staticmethod
     def _cap(title, width, note=""):
@@ -291,11 +353,36 @@ class Dashboard:
         fill = max(width - len(left) - len(right), 0)
         return (left + H * fill + right)[:width]
 
+    def _short_name(self, name):
+        """A recording's name, cut to the column it has to sit in.
+
+        The name carries the channel and the time, and the time is what
+        distinguishes one file from the next, so when it will not fit it is
+        the front that goes: cutting the tail leaves every row identical.
+        """
+        out = _safe(name, 64)
+        if out.startswith("rec-"):
+            out = out[4:]
+        if out.endswith(".wav"):
+            out = out[:-4]
+        # Today's date in a file written minutes ago says nothing and costs
+        # eight columns the time needs. The name on disk still carries it.
+        today = time.strftime("-%Y%m%d-")
+        if today in out:
+            out = out.replace(today, "  ", 1)
+        room = self.R - 16
+        if len(out) > room > 1:
+            out = "\u2026" + out[-(room - 1):]
+        return out
+
+    EDGE = DIM + V + OFF
+
     def _row(self, left, right):
-        return V + _field(*left, width=self.L) + V + _field(*right, width=self.R) + V
+        return (self.EDGE + _field(*left, width=self.L) + self.EDGE
+                + _field(*right, width=self.R) + self.EDGE)
 
     def _full(self, text):
-        return V + _fit(" " + text, self.W - 2) + V
+        return self.EDGE + _fit(" " + text, self.W - 2) + self.EDGE
 
     # -- drawing -------------------------------------------------------------
 
@@ -369,7 +456,7 @@ class Dashboard:
 
         if st.get("recording"):
             rstate = BOLD + RED + "REC " + _ms(st.get("rec_seconds", 0)) + OFF
-            rfile = _safe(st.get("rec_name", ""), 40)
+            rfile = self._short_name(st.get("rec_name", ""))
         else:
             rstate = DIM + "idle" + OFF
             rfile = DIM + "-" + OFF
@@ -382,19 +469,26 @@ class Dashboard:
         # whether any measurement has arrived: before the baseline fills there
         # is no spectrum yet, and switching panels when it appears would label
         # a whole band as one channel for the first few seconds.
+        tr = self.trace_rows
+        gut = 7 if inner > 50 else 0
         if st.get("nch", 0) > 1:
             spec = spec if spec is not None else []
             bandhdr = self._joinwide("band  %.3f - %.3f MHz" % (lo / 1e6, hi / 1e6),
-                                     "0 .. 25 dB over baseline")
-            bandrow = self._full(_spark(spec, inner, 0.0, 25.0, GREEN, thr)
-                                 if len(spec) else DIM + "building baseline" + OFF)
-            bandaxis = self._full(DIM + _axis(lo, hi, inner) + OFF)
+                                     "%g dB opens the squelch" % thr)
+            if len(spec):
+                bandrows = [self._full(r) for r in _spark_rows(
+                    spec, inner, tr, 0.0, 25.0, GREEN, thr, gut, "25dB", "0")]
+            else:
+                bandrows = [self._full(DIM + "building baseline" + OFF)] * tr
+            bandaxis = self._full(" " * gut + DIM + _axis(lo, hi, inner - gut) + OFF)
         else:
             span = st.get("hist_seconds", 0.0)
             bandhdr = self._joinwide("signal  %s" % _safe(st.get("tuned", ""), 32),
-                                     "last %.0f s, 0 .. 25 dB" % span)
-            bandrow = self._full(_spark(list(hist or []), inner, 0.0, 25.0, GREEN, thr))
-            bandaxis = self._full(DIM + _time_axis(span, inner) + OFF)
+                                     "%g dB opens the squelch" % thr)
+            bandrows = [self._full(r) for r in _spark_rows(
+                list(hist or []), inner, tr, 0.0, 25.0, GREEN, thr, gut, "25dB", "0")]
+            bandaxis = self._full(" " * gut + DIM
+                                  + _time_axis(span, inner - gut) + OFF)
 
         lv = list(st.get("levels") or [])
         peak = max(st.get("level_peak", 1e-9), 1e-9)
@@ -402,10 +496,13 @@ class Dashboard:
         # a linear bar spends nine tenths of its height on the loudest tenth
         # of the speech and shows the rest as nothing.
         db = [(20.0 * math.log10(max(v, 1e-12) / peak)) if v > 0 else -40.0 for v in lv]
-        audiohdr = self._wide("audio level", "last %.1f s, -40 .. 0 dB" % (
+        audiohdr = self._wide("audio level", "last %.0f s, -40 .. 0 dB below peak" % (
             len(lv) * st.get("frame_ms", 0) / 1000.0))
-        audiorow = self._full(_spark(db, inner, -40.0, 0.0, CYAN, -18.0)
-                              if db else DIM + "silent" + OFF)
+        if db:
+            audiorows = [self._full(r) for r in _spark_rows(
+                db, inner, tr, -40.0, 0.0, CYAN, -18.0, gut, "0dB", "-40")]
+        else:
+            audiorows = [self._full(DIM + "silent" + OFF)] * tr
 
         last = _safe(st.get("last") or "", 100) or (DIM + "no detection yet" + OFF)
 
@@ -430,8 +527,8 @@ class Dashboard:
                       ("preroll/lost", "%.1fs / %d,%d"
                        % (st.get("preroll", 0.0), st.get("cap_drops", 0),
                           st.get("audio_drops", 0)))),
-        ] + ([bandhdr, bandrow, bandaxis] if self.traces >= 1 else []) \
-          + ([audiohdr, audiorow] if self.traces >= 2 else []) + [
+        ] + ([bandhdr] + bandrows + [bandaxis] if self.traces >= 1 else []) \
+          + ([audiohdr] + audiorows if self.traces >= 2 else []) + [
             self._wide("last detection"),
             self._full(last),
             self._bot(_safe(st.get("keys", ""), 48)),
