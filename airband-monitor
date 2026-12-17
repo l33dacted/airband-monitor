@@ -93,7 +93,18 @@ while (( $# )); do
     --listen)  LISTEN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --)        shift; MONARGS=("$@"); break ;;
-    *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      echo "unknown option: $1" >&2
+      # Most of these are monitor.py's own options typed in the wrong place,
+      # which is an easy mistake to make and a slow one to find in the usage
+      # text, so say exactly what to do instead of printing all of it.
+      if python3 "$HERE/monitor.py" --help 2>/dev/null | grep -q -- "${1%%=*}"; then
+        echo "  monitor.py takes that one. Everything after -- goes to it:" >&2
+        echo "    airband-monitor <launcher options> -- $1" >&2
+      else
+        usage >&2
+      fi
+      exit 2 ;;
   esac
 done
 
@@ -132,9 +143,18 @@ esac
 SINGLE=0
 [[ -n $ONLY && $ONLY != *,* ]] && SINGLE=1
 if (( ! RATE_SET )); then
-  if [[ $RADIO == hackrf ]] && (( SINGLE )); then
+  if (( SINGLE )); then
+    # One channel needs 2 MSPS and nothing more, whichever radio it is. The
+    # band-wide rate costs ten times the samples to reach the same audio, and
+    # on a slower machine that is the difference between keeping up and
+    # falling behind, which is heard as gaps rather than seen as a number.
     RATE=2000000
-    echo "rate: 2 MSPS, which is what one channel needs and what USB 2.0 carries"
+    if [[ $RADIO == hackrf ]]; then
+      echo "rate: 2 MSPS, which is what one channel needs and what USB 2.0 carries"
+    else
+      echo "rate: 2 MSPS, which is what one channel needs. Pass --rate 20000000"
+      echo "      to watch the whole band while listening to this one."
+    fi
   else
     RATE=20000000
   fi

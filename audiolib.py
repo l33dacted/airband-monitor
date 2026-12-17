@@ -276,7 +276,15 @@ def output_devices():
     for line in out.splitlines():
         m = re.search(r"\[(\d+)\]\s+(.*?)\s*$", line)
         if m and "AudioToolbox" in line:
-            found.append((int(m.group(1)), m.group(2)))
+            name = m.group(2)
+            # CoreAudio leaves the friendly name empty on some devices and
+            # ffmpeg prints "(null)" for it. The engine string after the comma
+            # still says what the thing is, so fall back to that rather than
+            # offer the user a row that names nothing.
+            if name.startswith("(null)"):
+                rest = name.split(",", 1)
+                name = rest[1].strip() if len(rest) > 1 and rest[1].strip() else "unnamed device"
+            found.append((int(m.group(1)), name))
     return found
 
 

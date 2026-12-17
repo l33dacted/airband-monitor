@@ -682,6 +682,7 @@ def main(argv=None):
                     impulses=impulses, clipped=clipped,
                     cap_drops=writer.dropped,
                     audio_drops=speaker.dropped if speaker else 0,
+                    audio_failed=(speaker.failed if speaker else None),
                     )
                 dash.draw(state)
 

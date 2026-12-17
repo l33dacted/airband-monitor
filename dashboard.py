@@ -325,7 +325,13 @@ class Dashboard:
         cc = RED if clipped else OFF
         thr = st.get("threshold", 3.0)
 
-        if not st.get("audio"):
+        failed = st.get("audio_failed")
+        if st.get("audio") and failed:
+            # The player exiting is otherwise silent in both senses: the audio
+            # thread stops, the queue fills, and the only sign is a drop count
+            # climbing in a corner. Say it where the eye already is.
+            squelch = BOLD + RED + "PLAYER STOPPED" + OFF
+        elif not st.get("audio"):
             squelch = DIM + "off" + OFF
         elif st.get("open"):
             squelch = BOLD + GREEN + "OPEN" + OFF + "   " + st.get("listening", "")
@@ -396,7 +402,8 @@ class Dashboard:
             self._mid("audio", "recording"),
             self._row(("squelch", squelch), ("state", rstate)),
             self._row(("level", level), ("file", rfile)),
-            self._row(("device", _safe(st.get("device", ""), 40) or DIM + "system default" + OFF),
+            self._row(("device", (RED + _safe(failed, 34) + OFF) if failed
+                      else _safe(st.get("device", ""), 40) or DIM + "system default" + OFF),
                       ("preroll/lost", "%.1fs / %d,%d"
                        % (st.get("preroll", 0.0), st.get("cap_drops", 0),
                           st.get("audio_drops", 0)))),
