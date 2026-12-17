@@ -342,6 +342,8 @@ def find_player(out_rate, explicit=None, device=None):
 
 
 class Speaker:
+    AGC_RANGE = 8.0            # 18 dB
+
     """Demodulate and play on a thread of its own.
 
     The read loop must never wait on audio. Blocks go to a short queue and a
@@ -362,6 +364,10 @@ class Speaker:
         self.gate = Gate(out_rate, hang_s)
         self.out_rate = out_rate
         self.gain = gain
+        # How far the gain may rise above the least it has needed in this
+        # transmission: 18 dB, enough to lift a quiet station and not enough to
+        # bring the noise floor with it.
+        self._agc_floor = 1e9
         self.dropped = 0
         self.failed = None
         self.device = device
@@ -427,7 +433,10 @@ class Speaker:
                 env = env - env.mean()
                 if hold:
                     self.gate.hold()
+                was_open = self.gate.open
                 open_now = self.gate.open
+                if not open_now and was_open:
+                    self._agc_floor = 1e9
                 audio = self.gate.apply(env)
                 rms = float(np.sqrt(np.mean(audio * audio))) if open_now else 0.0
                 if rms > self.level_peak:
@@ -439,10 +448,22 @@ class Speaker:
                     # it. Fast down, slow up: a transmission that starts loud
                     # must not spend its first syllable clipping, and one that
                     # pauses must not have the gain crawl up into the silence.
+                    #
+                    # Two limits, both there to stop the same thing. The gain
+                    # only moves while the detector still says the channel is
+                    # live: through the hang at the end there is nothing under
+                    # the gate but noise, and letting the gain chase it lifts
+                    # that noise about 12 dB in eight tenths of a second, which
+                    # is heard as a hiss swelling after every transmission. And
+                    # within one transmission it may not climb more than
+                    # AGC_RANGE above the quietest setting it has needed, so a
+                    # weak signal is brought up but the floor under it is not
+                    # brought up with it.
                     peak = float(np.abs(audio).max())
-                    if peak > 1e-6:
-                        want = 0.6 / peak
+                    if hold and peak > 1e-6:
+                        want = min(0.6 / peak, self._agc_floor * self.AGC_RANGE)
                         self._agc += (0.7 if want < self._agc else 0.05) * (want - self._agc)
+                        self._agc_floor = min(self._agc_floor, self._agc)
                     audio = audio * (self._agc * self.gain)
                     # The AGC still only reacts after the fact, so a limiter
                     # takes the first block of a burst rather than the clipper.

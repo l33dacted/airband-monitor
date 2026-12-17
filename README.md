@@ -159,6 +159,17 @@ Narrowing it costs nothing and removes hiss. Narrowing `--bandwidth` keeps
 power off the converter. Narrowing `--rate` is the only one that reduces how
 much of the band can be seen at all.
 
+### The gain between stations
+
+The audio AGC only moves while the detector still says the channel is live. Through
+the hang at the end of a transmission there is nothing under the open gate but
+noise, and a gain that chases it lifts that noise about 12 dB in eight tenths of
+a second, heard as a hiss swelling after every transmission. Within one
+transmission the gain may not climb more than 18 dB above the quietest setting
+it has needed, so a weak station is brought up without the floor coming up with
+it. Measured on a second of speech followed by the hang: before, the gain went
+1.4x to 11x and the noise rose 11.8 dB; after, both are flat.
+
 ### Where it plays
 
 ```sh
