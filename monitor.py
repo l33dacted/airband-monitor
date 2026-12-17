@@ -304,6 +304,12 @@ def main(argv=None):
     aud.add_argument("--audio-hang", type=float, default=0.8, metavar="SECONDS",
                      help="how long the squelch stays open after a transmission "
                           "ends, so that a pause mid-sentence does not cut it off")
+    aud.add_argument("--audio-bw", type=float, default=7000.0, metavar="HZ",
+                     help="width of the AM channel to demodulate, counted the "
+                          "way a receiver counts it: the whole channel, not the "
+                          "distance from its centre. An airband voice channel "
+                          "carries almost nothing above 2 kHz of audio, so "
+                          "narrowing this throws away hiss and not speech")
     aud.add_argument("--audio-gain", type=float, default=1.0,
                      help="multiplies the level after the automatic gain")
     aud.add_argument("--audio-cmd", metavar="CMD",
@@ -446,7 +452,7 @@ def main(argv=None):
                 hang_s=args.audio_hang, gain=args.audio_gain,
                 cmd=args.audio_cmd, wav_path=args.audio_wav,
                 device=args.audio_device, preroll_s=args.record_preroll,
-                center_hz=center)
+                center_hz=center, passband=args.audio_bw / 2.0)
         except ValueError as exc:
             raise SystemExit("--audio-rate %d: %s" % (args.audio_rate, exc))
         if not args.quiet:

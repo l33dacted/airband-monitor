@@ -142,6 +142,23 @@ The audio runs about one frame, 105 ms, behind the air. To keep what was
 played, add `-- --audio-wav heard.wav`: only the parts the squelch opened for
 are written, and a run restarting its segments appends rather than starts over.
 
+### How wide a channel
+
+Three different widths get called bandwidth, and only one of them is in the
+radio:
+
+| | Option | Where | Default at 2 MSPS |
+|:--|:--|:--|--:|
+| analog filter before the ADC | `--bandwidth` | radio hardware | 2 MHz |
+| sample rate | `--rate` | radio hardware | 2 MSPS |
+| AM channel demodulated | `--audio-bw` | software | 7 kHz |
+| channel width integrated per detection | `-- --halfbw` | software | ±3.5 kHz |
+
+The one a receiver's "bandwidth" control usually means is `--audio-bw`.
+Narrowing it costs nothing and removes hiss. Narrowing `--bandwidth` keeps
+power off the converter. Narrowing `--rate` is the only one that reduces how
+much of the band can be seen at all.
+
 ### Where it plays
 
 ```sh
@@ -291,6 +308,7 @@ For the launcher, before the `--`:
 | `--lna` `--vga` `--amp` | 24, 20, 0 | HackRF only, and rounded to the steps it accepts. Raise the LNA until the noise floor lifts, trim with the VGA, leave the amplifier alone. |
 | `--only` | none | Watch these channels and no others, as `xxx.xxx,xxx.xxx`, snapped to the grid. Fewer than five channels turns the neighbour-contrast test off, because there are no neighbours to compare against. |
 | `--listen` | off | Shorthand for `--audio --no-capture`. |
+| `--audio-bw` | 7000 Hz | Width of the AM channel, as SDR++ and other receivers count it. |
 | `--device` | system default | Audio output to play to. `--list-devices` prints the numbers, inputs included, because CoreAudio numbers them together. |
 | `--rec` | `recordings/` | Where `r` writes a recording. |
 
@@ -321,6 +339,7 @@ For audio, after the `--`:
 | `--audio` | off | Play the channel that is transmitting. |
 | `--audio-hang` | 0.8 s | How long the squelch stays open after a transmission ends, so a pause mid-sentence does not cut it off. |
 | `--audio-rate` | 16000 Hz | Must divide the sample rate. |
+| `--audio-bw` | 7000 Hz | Width of the AM channel to demodulate, counted the way a receiver counts it: the whole channel, not the distance from its centre, so the audio kept is half of it. Airband voice carries almost nothing above 2 kHz, so 4000 throws away hiss and not speech. Measured on a channel carrying tones: at 4000, 2.5 kHz comes back 12 dB down and 3.4 kHz 35 dB down. |
 | `--audio-gain` | 1.0 | Multiplies the level after the automatic gain. |
 | `--audio-cmd` | `ffplay` | A command that reads raw mono signed 16-bit samples on stdin. |
 | `--audio-wav` | none | Also keep what was played, transmissions only. |

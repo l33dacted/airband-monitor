@@ -352,8 +352,9 @@ class Speaker:
 
     def __init__(self, offset_hz, in_rate, out_rate=16000, hang_s=0.8,
                  gain=1.0, cmd=None, depth=6, wav_path=None, device=None,
-                 preroll_s=10.0, center_hz=0.0):
-        self.demod = ChannelDemod(offset_hz, in_rate, out_rate)
+                 preroll_s=10.0, center_hz=0.0, passband=3500.0):
+        self.demod = ChannelDemod(offset_hz, in_rate, out_rate,
+                                  passband=passband)
         # Only the offset from the tuned centre is needed to demodulate, but a
         # recording has to be filed under the frequency a person would look it
         # up by, so the centre is kept to turn one into the other.

@@ -32,6 +32,7 @@ AMP=${AMP:-0}             # HackRF front-end amplifier, 0 or 1
 CENTER=${CENTER:-}
 ONLY=""
 BW=""
+AMBW=""
 DEVICE=""
 RECDIR=""
 LISTEN=0
@@ -65,6 +66,10 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
             sample rate. Narrowing it below the rate keeps out-of-band power
             off the converter, which is worth doing when one channel is being
             watched; widening it past the rate lets the edges alias.
+  --audio-bw
+            width of the AM channel to demodulate, in Hz, the way a receiver
+            counts it. Default 7000. Airband voice carries almost nothing above
+            2 kHz of audio, so 4000 throws away hiss and not speech.
   --device  play to this audio output; --list-devices prints the numbers
   --rec     where a recording goes when you press r (default: recordings/)
   --listen  play what is received and record nothing: silent until a channel
@@ -104,6 +109,7 @@ while (( $# )); do
     --caps)    CAPS=$2; shift 2 ;;
     --only)    ONLY=$2; shift 2 ;;
     --bandwidth) BW=$2; shift 2 ;;
+    --audio-bw)  AMBW=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
     --rec)     RECDIR=$2; shift 2 ;;
     --list-devices) exec python3 "$HERE/monitor.py" --list-audio-devices ;;
@@ -206,6 +212,7 @@ if (( LISTEN )); then
   # worth what it costs: run in one piece unless --segment says otherwise.
   (( SEGMENT_SET )) || SEGMENT=$TOTAL
   EXTRA+=(--audio --no-capture)
+  [[ -n $AMBW ]] && EXTRA+=(--audio-bw "$AMBW")
   [[ -n $DEVICE ]] && EXTRA+=(--audio-device "$DEVICE")
   [[ -n $RECDIR ]] && EXTRA+=(--record-dir "$RECDIR")
   command -v ffplay >/dev/null || {
