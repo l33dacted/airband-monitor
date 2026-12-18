@@ -369,6 +369,16 @@ class Speaker:
     # ones do inside their demodulator, sets VOICE_HI to None.
     VOICE_LO = 300.0
     VOICE_HI = 3400.0
+    # Spectral subtraction. The noise is measured while the gate is shut, when
+    # what arrives is noise by definition, and taken off what comes through
+    # while it is open. Subtracting all of it leaves holes that warble, so a
+    # floor is kept: NR_FLOOR of the original bin survives however much noise
+    # was estimated there.
+    DENOISE = False
+    NR_FFT = 512
+    NR_OVER = 1.6            # take off more than measured, to cover the spread
+    NR_FLOOR = 0.12
+    NR_ADAPT = 0.15
     AGC_FALL = 0.7
     AGC_RISE = 0.2
 
@@ -431,6 +441,12 @@ class Speaker:
         else:
             self._b_voice = None
             self._zi_voice = None
+        n = self.NR_FFT
+        self._nr_win = np.hanning(n + 1)[:n].astype(np.float32)
+        self._nr_noise = np.zeros(n // 2 + 1, dtype=np.float32)
+        self._nr_seen = 0
+        self._nr_carry = np.zeros(0, dtype=np.float32)
+        self._nr_tail = np.zeros(n - n // 2, dtype=np.float32)
         self._q = queue.Queue(maxsize=depth)
         self._proc = None
         self._wav = None
@@ -464,6 +480,47 @@ class Speaker:
                                         zi=self._zi_voice)
         return y.astype(np.float32)
 
+    def _denoise(self, y, quiet):
+        """Spectral subtraction, overlap-added across block boundaries.
+
+        While the gate is shut the channel carries noise and nothing else, so
+        that is when the noise spectrum is measured. While it is open the
+        measurement is held still and taken off each bin, which leaves the
+        parts of the band speech occupies and flattens the rest.
+
+        Hann windows at half-overlap sum to a constant, so the windowed pieces
+        add back to unity without a comb across the joins. The tail of the last
+        block is carried, which is what makes this continuous rather than a
+        series of independently processed chunks with a seam at each edge.
+        """
+        n = self.NR_FFT
+        hop = n // 2
+        y = np.concatenate([self._nr_carry, y])
+        if len(y) < n:
+            self._nr_carry = y
+            return np.zeros(0, dtype=np.float32)
+        nframes = 1 + (len(y) - n) // hop
+        out = np.zeros(nframes * hop + n, dtype=np.float32)
+        for i in range(nframes):
+            seg = y[i * hop:i * hop + n] * self._nr_win
+            S = np.fft.rfft(seg)
+            mag = np.abs(S)
+            if quiet:
+                # Converge quickly at first, then follow slowly: the floor of a
+                # channel moves with the gain and the band, not by the second.
+                r = 1.0 if self._nr_seen == 0 else self.NR_ADAPT
+                self._nr_noise += r * (mag - self._nr_noise)
+                self._nr_seen += 1
+            keep = np.maximum(mag - self.NR_OVER * self._nr_noise,
+                              self.NR_FLOOR * mag)
+            S = S * (keep / np.maximum(mag, 1e-12))
+            out[i * hop:i * hop + n] += np.fft.irfft(S, n).astype(np.float32)
+        out[:len(self._nr_tail)] += self._nr_tail
+        done = nframes * hop
+        self._nr_tail = out[done:done + n - hop].copy()
+        self._nr_carry = y[done:]
+        return out[:done]
+
     def _run(self):
         try:
             self._proc = subprocess.Popen(
@@ -489,10 +546,18 @@ class Speaker:
                     self.demod.set_offset(offset)
                 env = self.demod.feed(np.frombuffer(block, dtype="<i2"))
                 env = self._shape(env)
+                if self.DENOISE:
+                    # Measured before the hold is applied, so the block that
+                    # opens the gate is still counted as noise: it is, up to
+                    # the moment the detector says otherwise.
+                    env = self._denoise(env, not self.gate.open)
                 if hold:
                     self.gate.hold()
                 was_open = self.gate.open
                 open_now = self.gate.open
+                if not len(env):
+                    # The denoiser is still filling its first window.
+                    continue
                 if not open_now and was_open:
                     self._agc_floor = 1e9
                 audio = self.gate.apply(env)

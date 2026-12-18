@@ -485,6 +485,13 @@ def main(argv=None):
                           "channel around 0.6")
     aud.add_argument("--no-deemphasis", action="store_true",
                      help="nfm only: do not undo the 750 us pre-emphasis")
+    aud.add_argument("--audio-threshold", type=float, default=None, metavar="DB",
+                     help="the speaker's own threshold, if it should be "
+                          "stricter than the detector's. The log still gets "
+                          "every detection; only what you hear is held back")
+    aud.add_argument("--denoise", action="store_true",
+                     help="measure the noise while the squelch is shut and "
+                          "subtract it from what comes through while it is open")
     aud.add_argument("--audio-gain", type=float, default=1.0,
                      help="multiplies the level after the automatic gain")
     aud.add_argument("--audio-cmd", metavar="CMD",
@@ -683,6 +690,7 @@ def main(argv=None):
                 maker.DEEMPHASIS = not args.no_deemphasis
             else:
                 maker = audiolib.Speaker
+            maker.DENOISE = args.denoise
             speaker = maker(
                 float(chans[sel]) - center, rate, args.audio_rate,
                 hang_s=args.audio_hang, gain=args.audio_gain,
@@ -1027,7 +1035,16 @@ def main(argv=None):
                 # flat channel: nothing to open the gate, and silence. The
                 # detector is right -- there is no event -- so the gate is
                 # told to stay open rather than the detector made to lie.
-                live = True if args.no_squelch else (sel in hot)
+                if args.no_squelch:
+                    live = True
+                elif args.audio_threshold is None:
+                    live = sel in hot
+                else:
+                    # The detector's own list still drives the log. The speaker
+                    # asks a harder question of the same measurement, so a weak
+                    # hit is recorded without being played.
+                    live = (sel in hot
+                            and float(snr[sel]) >= args.audio_threshold)
                 if not live and hot and nch > 1 and not speaker.gate.open:
                     sel = sorted(hot)[0]
                     retune = float(chans[sel]) - center

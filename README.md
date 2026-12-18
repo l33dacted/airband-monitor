@@ -99,6 +99,8 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--device` | system | audio output, from `--list-devices` |
 | `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
 | `--no-squelch` | off | keep the gate open whatever the detector says, for a carrier that never stops |
+| `--audio-threshold` | the detector's | the speaker's own threshold, when it should be stricter. Every detection is still logged; only what is played is held back |
+| `--denoise` | off | measure the noise while the squelch is shut and subtract it from what comes through while it is open. Needs the squelch to close sometimes, so it does nothing under `--no-squelch` |
 | `--audio-bw` | 7000 Hz | channel width to demodulate, as a receiver counts it |
 | `--total` `--segment` | 3600 / 600 | how long to run, and how often to restart the radio |
 
