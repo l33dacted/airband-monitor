@@ -285,6 +285,76 @@ class CaptureWriter:
         self._t.join(timeout=30.0)
 
 
+class Reader:
+    """Fills frames on a thread, so processing a frame cannot stall the read.
+
+    A pipe on macOS holds 64 KiB. At 10 MSPS that is 1.6 ms of slack, so any
+    hesitation longer than that -- a redraw, a garbage collection, a disk
+    write -- fills the pipe, blocks the radio's writer, and overruns its USB
+    buffers; the stream then dies and the whole run restarts. At 2 MSPS the
+    same 64 KiB is 8 ms and the same hesitation goes unnoticed, which is why
+    this only showed up on the wider bands.
+
+    Reading on its own thread puts whole frames between the radio and the work,
+    turning milliseconds of slack into most of a second.
+    """
+
+    def __init__(self, src, nbytes, depth=8):
+        self.src = src
+        self.nbytes = nbytes
+        self.started = False
+        self.dropped = 0
+        self.deepest = 0
+        self._q = queue.Queue(maxsize=depth)
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, name="reader", daemon=True)
+        self._t.start()
+
+    def _run(self):
+        empties = 0
+        while not self._stop.is_set():
+            buf = bytearray(self.nbytes)
+            mv = memoryview(buf)
+            got = 0
+            while got < self.nbytes and not self._stop.is_set():
+                try:
+                    n = self.src.readinto(mv[got:])
+                except (OSError, ValueError):
+                    n = 0
+                if not n:
+                    empties += 1
+                    wait = STALL_WAIT if self.started else START_WAIT
+                    if empties * 0.02 > wait:
+                        self._q.put(None)
+                        return
+                    time.sleep(0.02)
+                    continue
+                empties = 0
+                got += n
+            if got < self.nbytes:
+                return
+            self.started = True
+            try:
+                self._q.put_nowait(bytes(buf))
+            except queue.Full:
+                # The work is behind by a whole buffer's worth. Dropping the
+                # oldest frame keeps the radio running: a gap in the audio is
+                # better than a stream that dies and takes the run with it.
+                self.dropped += 1
+                try:
+                    self._q.get_nowait()
+                    self._q.put_nowait(bytes(buf))
+                except (queue.Empty, queue.Full):
+                    pass
+            self.deepest = max(self.deepest, self._q.qsize())
+
+    def get(self):
+        return self._q.get()
+
+    def stop(self):
+        self._stop.set()
+
+
 def open_source(path):
     """Open a FIFO without hanging forever if nothing ever writes to it.
 
@@ -440,6 +510,10 @@ def main(argv=None):
                    help="report every channel separately, as before. A signal "
                         "wider than the channel step then appears once per "
                         "channel it covers")
+    p.add_argument("--read-depth", type=int, default=8, metavar="N",
+                   help="frames held between the radio and the work. Each one "
+                        "is a frame's worth of memory and a frame's worth of "
+                        "slack; eight is most of a second at any rate")
     p.add_argument("--runs", metavar="FILE",
                    help="where to record one line a run: what was watched, "
                         "for how long, and how much it heard. Defaults to "
@@ -733,9 +807,8 @@ def main(argv=None):
     t0 = wall0 = time.time()
     clipped = impulses = empties = 0
     started = False
-    buf = bytearray(nbytes)
-    mv = memoryview(buf)
     src = sys.stdin.buffer if args.source == "-" else open_source(args.source)
+    reader = Reader(src, nbytes, depth=args.read_depth)
     fo = open(args.events, "a")
     # Beside the events, not inside them: one is a list of detections and the
     # other a list of runs, and a reader of either should not have to filter
@@ -760,24 +833,13 @@ def main(argv=None):
                 raise EOFError(
                     "reached the %.0f s wall limit with %.0f s of %.0f s received"
                     % (wall_limit, frame * CHUNK / rate, args.seconds))
-            got = 0
-            while got < nbytes:
-                n = src.readinto(mv[got:])
-                if not n:
-                    # Before the first sample this is the radio still starting
-                    # up; after it, the stream has died and the run should end
-                    # so that the launcher can restart it.
-                    empties += 1
-                    if empties * 0.02 > (STALL_WAIT if started else START_WAIT):
-                        raise EOFError(
-                            "source stopped producing samples" if started else
-                            "radio produced no samples within %.0f s; did it start?"
-                            % START_WAIT)
-                    time.sleep(0.02)
-                    continue
-                started = True
-                empties = 0
-                got += n
+            buf = reader.get()
+            if buf is None:
+                raise EOFError(
+                    "source stopped producing samples" if reader.started else
+                    "radio produced no samples within %.0f s; did it start?"
+                    % START_WAIT)
+            started = True
 
             raw = np.frombuffer(buf, dtype=in_dtype)
             if args.format == "s8":
@@ -1062,6 +1124,12 @@ def main(argv=None):
                 }
                 events.append(ev)
                 fo.write(json.dumps(ev) + "\n")
+        reader.stop()
+        if reader.dropped:
+            print(dashboard.line("warn", "the detector fell behind the radio: "
+                  "dropped %d frame%s. Raise --read-depth, or lower the rate"
+                  % (reader.dropped, "" if reader.dropped == 1 else "s")),
+                  flush=True)
         if keys is not None:
             keys.stop()
         dash.close()
