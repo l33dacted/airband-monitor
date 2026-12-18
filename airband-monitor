@@ -53,7 +53,7 @@ warn() { if [[ -t 1 ]]; then printf ' \033[33m!\033[0m \033[33m%s\033[0m\n' "$*"
 
 usage() {
   cat <<'USAGE'
-usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
+usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS|--forever]
                        [--segment SECONDS] [--gain DB] [--lna DB] [--vga DB]
                        [--amp 0|1] [--center HZ] [--rate HZ] [--bandwidth HZ]
                        [--events FILE]
@@ -63,6 +63,8 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
 
   --radio   which radio to drive. The default looks for a bladeRF first and
             then a HackRF, and uses whichever answers.
+  --total   how long to run, in seconds. Default 3600, one hour.
+  --forever run until you stop it with ctrl-c. The same as --total 0.
   --only    watch these channels and no others, snapped to the 25 kHz grid.
             One channel turns the whole thing into a receiver.
   --bandwidth
@@ -83,7 +85,9 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS]
             2 kHz of audio, so 4000 throws away hiss and not speech.
   --volume  multiply the audio. 1 is as the automatic gain leaves it, 3 is
             three times that. The limiter still catches the peaks.
-  --device  play to this audio output; --list-devices prints the numbers
+  --device  play to this audio output, by the number --list-devices gives
+            it, or any part of its name. Only the outputs that can be
+            played to are numbered, so the count skips the microphones
   --rec     where a recording goes when you press r (default: recordings/)
   --listen  play what is received and record nothing: silent until a channel
             transmits, as a radio with its squelch set is silent.
@@ -101,7 +105,8 @@ Replace xxx.xxx with a channel in MHz.
   airband-monitor --total 3600
   airband-monitor --listen --only xxx.xxx
   airband-monitor --radio hackrf --listen --only xxx.xxx
-  airband-monitor --listen --only xxx.xxx --device 3 --rec ~/atc
+  airband-monitor --listen --only xxx.xxx --device 1 --rec ~/atc
+  airband-monitor --listen --only xxx.xxx --forever
   airband-monitor --total 120 -- --inject xxx.xxx:-55:25:4 --no-capture
 USAGE
 }
@@ -111,6 +116,7 @@ while (( $# )); do
   case "$1" in
     --radio)   RADIO=$2; shift 2 ;;
     --total)   TOTAL=$2; shift 2 ;;
+    --forever) TOTAL=0; shift ;;
     --segment) SEGMENT=$2; SEGMENT_SET=1; shift 2 ;;
     --gain)    GAIN=$2; shift 2 ;;
     --lna)     LNA=$2; shift 2 ;;
@@ -410,7 +416,13 @@ if (( LISTEN )); then
   # for someone listening is the middle of a sentence. When a person is at
   # the keyboard a dead radio is noticed immediately, so the timer is not
   # worth what it costs: run in one piece unless --segment says otherwise.
-  (( SEGMENT_SET )) || SEGMENT=$TOTAL
+  if (( ! SEGMENT_SET )); then
+    # A run with an end runs in one piece. A run without one still has to
+    # survive the night, so it is cut into hours: the restart costs about six
+    # seconds of silence once an hour, which buys a radio that comes back
+    # after whatever took it away.
+    if (( TOTAL == 0 )); then SEGMENT=3600; else SEGMENT=$TOTAL; fi
+  fi
   EXTRA+=(--audio --no-capture)
   [[ -n $AMBW ]] && EXTRA+=(--audio-bw "$AMBW")
   [[ -n $VOL ]] && EXTRA+=(--audio-gain "$VOL")
@@ -538,6 +550,10 @@ fi
 
 [[ $RADIO == hackrf ]] && BW_SHOWN=$BBFILT || BW_SHOWN=$BW
 say "radio $RADIO, centre $CENTER Hz, rate $RATE Hz, bandwidth $BW_SHOWN Hz, format $FORMAT"
+if (( TOTAL == 0 )); then
+  if (( SEGMENT >= 120 )); then SEGTXT="$(( SEGMENT / 60 )) min"; else SEGTXT="${SEGMENT}s"; fi
+  say "no time limit: running until ctrl-c, restarting the radio every $SEGTXT"
+fi
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/airband.XXXXXX").fifo"
 CTRL="${FIFO%.fifo}.ctrl"   # radio commands, for changing gain and filter live
@@ -627,8 +643,14 @@ CTRLARG=()
 START=$(date +%s); SEG=0
 while :; do
   ELAPSED=$(( $(date +%s) - START ))
-  (( ELAPSED >= TOTAL )) && break
-  LEFT=$(( TOTAL - ELAPSED ))
+  if (( TOTAL == 0 )); then
+    # --forever. No deadline, so no tail to measure and nothing to stop for:
+    # every segment is a full one and ctrl-c is what ends the run.
+    LEFT=$SEGMENT
+  else
+    (( ELAPSED >= TOTAL )) && break
+    LEFT=$(( TOTAL - ELAPSED ))
+  fi
   # Starting the radio costs about five seconds. A tail shorter than that is
   # mostly startup and the figures it prints say more about tuning than about
   # the air, so stop instead of collecting it.

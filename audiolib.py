@@ -26,6 +26,7 @@ the decimation has thrown away 99.2 percent of the samples.
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import os
 import queue
 import re
@@ -325,6 +326,63 @@ def playable(index, timeout=12):
         return None
     first = (r.stderr.strip().splitlines() or ["it could not be opened"])[0]
     return re.sub(r"^\[[^\]]*\]\s*", "", first)
+
+
+def playable_devices():
+    """Every device that can actually be heard, numbered from 1.
+
+    CoreAudio hands ffmpeg one numbering for inputs and outputs together, and
+    that numbering moves whenever anything is plugged in or taken out: the two
+    rows a pair of headphones adds are a speaker and a microphone, and they
+    push every later row down by two. An index picked off that list was
+    therefore right until the next time the desk changed, which is how a run
+    came to spend an hour writing to a device that had become a microphone.
+
+    So the list the user is given is only the devices that answered when asked
+    to play, in their own numbering, and the real index is kept beside it. The
+    asking is what makes it trustworthy and it is also what makes it slow, so
+    all of them are asked at once: five devices measured 0.28 s together
+    against about a second each in turn.
+
+    Returns [(position, index, name), ...], position counting from 1.
+    """
+    devs = output_devices()
+    if not devs:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        why = list(pool.map(lambda d: playable(d[0]), devs))
+    out = []
+    for (index, name), bad in zip(devs, why):
+        if bad is None:
+            out.append((len(out) + 1, index, name))
+    return out
+
+
+def short_name(name):
+    """The part of a device name a person would recognise, serial left out.
+
+    ffmpeg prints the friendly name, a comma, then the CoreAudio engine
+    string, and only the first part belongs on screen. Some devices have no
+    friendly name at all and arrive as the engine string alone, which for a
+    USB device carries the hardware serial number: that must not reach a log
+    or a screenshot, so the engine class and anything serial-shaped are
+    dropped and what names the product is kept.
+    """
+    head = name.split(",", 1)[0].strip()
+    if ":" not in head:
+        return head or name
+    keep = []
+    for field in name.split(":")[1:]:
+        field = field.strip()
+        if not field or field.isdigit():
+            continue
+        # A serial is long, has no spaces, and mixes letters with digits.
+        if (len(field) >= 6 and " " not in field
+                and any(c.isdigit() for c in field)
+                and any(c.isalpha() for c in field)):
+            continue
+        keep.append(field)
+    return " ".join(keep) or "unnamed device"
 
 
 def find_player(out_rate, explicit=None, device=None):

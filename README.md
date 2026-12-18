@@ -48,8 +48,9 @@ disagree: what you hear is what was written down.
 Listen to one channel while it runs:
 
 ```sh
-./airband-monitor --listen --only xxx.xxx --gain 30 --device Speakers
-./airband-monitor --list-devices        # which audio output is which
+./airband-monitor --list-devices                 # numbers the outputs
+./airband-monitor --listen --only xxx.xxx --gain 30 --device 1
+./airband-monitor --listen --only xxx.xxx --gain 30 --forever
 ```
 
 Press `r` while it is running to start and stop a recording. The ten seconds
@@ -96,13 +97,14 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--rate` | fits the band | sample rate in Hz |
 | `--only` | all | watch one channel, or a few |
 | `--listen` | off | play the audio |
-| `--device` | system | audio output: a number from `--list-devices`, or any part of its name. A name is steadier, because the numbering shifts when a device is plugged in or taken out. A device that cannot be played to is reported and dropped; the run carries on and the log is still written |
+| `--device` | system | audio output: the number `--list-devices` gives it, or any part of its name. That numbering counts only the devices that can be played to, so it is not CoreAudio's own, which also counts microphones. A device that cannot be found is reported and the system default is used; the run carries on and the log is still written |
 | `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
 | `--no-squelch` | off | keep the gate open whatever the detector says, for a carrier that never stops |
 | `--audio-threshold` | the detector's | the speaker's own threshold, when it should be stricter. Every detection is still logged; only what is played is held back |
 | `--denoise` | off | measure the noise while the squelch is shut and subtract it from what comes through while it is open. Needs the squelch to close sometimes, so it does nothing under `--no-squelch` |
 | `--audio-bw` | 7000 Hz | channel width to demodulate, as a receiver counts it |
 | `--total` `--segment` | 3600 / 600 | how long to run, and how often to restart the radio |
+| `--forever` | off | run until ctrl-c. The same as `--total 0`. The radio is restarted every hour so that a stream which dies in the night comes back |
 
 Anything after `--` goes to the detector:
 

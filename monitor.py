@@ -500,11 +500,11 @@ def main(argv=None):
     aud.add_argument("--audio-wav", metavar="FILE",
                      help="also write everything played to this wav")
     aud.add_argument("--audio-device", metavar="N|NAME",
-                     help="play to this CoreAudio device instead of the "
-                          "system default: a number, or any part of its name. "
-                          "A name is steadier, because the numbering shifts "
-                          "when a device is plugged in or taken out. "
-                          "--list-audio-devices prints both")
+                     help="play to this device instead of the system "
+                          "default: the number --list-audio-devices gives "
+                          "it, or any part of its name. The numbering counts "
+                          "only the devices that can be played to, so it is "
+                          "not CoreAudio's own, which also counts microphones")
     aud.add_argument("--list-audio-devices", action="store_true",
                      help="print the audio devices and exit")
     aud.add_argument("--record-dir", default="recordings", metavar="DIR",
@@ -578,14 +578,26 @@ def main(argv=None):
 
     if args.list_audio_devices:
         import audiolib
-        devs = audiolib.output_devices()
-        if not devs:
+        all_devs = audiolib.output_devices()
+        if not all_devs:
             print("no devices found; is ffmpeg installed?")
             return 1
-        print("CoreAudio devices (inputs are listed too; the numbering is shared):")
-        for i, name in devs:
-            print("  %2d  %s" % (i, name))
-        print("\nPass one to --audio-device.")
+        devs = audiolib.playable_devices()
+        if not devs:
+            print("%d devices found, none of which would play. Is anything "
+                  "connected?" % len(all_devs))
+            return 1
+        print("Audio devices you can play to:")
+        for pos, _, name in devs:
+            print("  %2d  %s" % (pos, audiolib.short_name(name)))
+        rest = len(all_devs) - len(devs)
+        if rest:
+            print("\n%d other CoreAudio device%s %s a microphone or would "
+                  "not open, and %s not numbered."
+                  % (rest, "" if rest == 1 else "s",
+                     "is" if rest == 1 else "are",
+                     "is" if rest == 1 else "are"))
+        print("\nPass the number to --audio-device, or any part of the name.")
         return 0
     if not args.source:
         p.error("a source is required")
@@ -712,51 +724,65 @@ def main(argv=None):
 
     device_name = ""
     if args.audio and args.audio_device is not None and not args.audio_cmd:
-        devs = audiolib.output_devices()
-        if args.audio_device is not None:
+        # Resolved against the devices that answered when asked to play, not
+        # against CoreAudio's own numbering: see audiolib.playable_devices.
+        want = args.audio_device
+        devs = audiolib.playable_devices()
+        chosen = None
+        listing = ", ".join("%d %s" % (pos, audiolib.short_name(n))
+                            for pos, _, n in devs)
+        if not devs:
+            print(dashboard.line("warn", "no audio device would play; "
+                  "carrying on without sound, so the log is still written"),
+                  flush=True)
+            args.audio = False
+        else:
             try:
-                args.audio_device = int(args.audio_device)
+                pos = int(want)
             except ValueError:
-                want = args.audio_device.lower()
-                hit = [(i, n) for i, n in devs if want in n.lower()]
-                if len(hit) == 1:
-                    args.audio_device = hit[0][0]
-                elif not hit:
-                    print(dashboard.line("warn",
-                          "no audio device matches %r; using the system "
-                          "default" % args.audio_device), flush=True)
-                    args.audio_device = None
+                pos = None
+            if pos is not None:
+                hit = [d for d in devs if d[0] == pos]
+                if hit:
+                    chosen = hit[0]
                 else:
                     print(dashboard.line("warn",
-                          "%r matches %d devices (%s); using the first"
-                          % (args.audio_device, len(hit),
-                             ", ".join(str(i) for i, _ in hit))), flush=True)
-                    args.audio_device = hit[0][0]
-        for i, n in devs:
-            if i == args.audio_device:
-                device_name = n
-                break
-        why = audiolib.playable(args.audio_device)
-        if why:
-            # Not fatal. The run's job is to watch the band and write the log;
-            # listening is something done on top of that. Exiting here threw
-            # away a whole session's detections because a pair of headphones
-            # had been unplugged and the numbering moved under the index that
-            # was asked for. The device is dropped and the run goes on.
-            ok = [(i, n) for i, n in devs if audiolib.playable(i) is None]
-            print(dashboard.line("warn",
-                  "--audio-device %s cannot be played to: %s. Carrying on "
-                  "without it, so the log is still written. Playable here: %s"
-                  % (args.audio_device, why,
-                     ", ".join("%d %s" % (i, n.split(",")[0][:28])
-                               for i, n in ok) or "none")), flush=True)
-            if len(ok) == 1:
-                args.audio_device = ok[0][0]
-                device_name = ok[0][1]
-                print(dashboard.line("info", "using the only one there is: "
-                                     "%d" % args.audio_device), flush=True)
+                          "--audio-device %d: there %s only %d to play to "
+                          "(%s)" % (pos, "is" if len(devs) == 1 else "are",
+                                    len(devs), listing)), flush=True)
             else:
-                args.audio = False
+                low = want.lower()
+                hit = [d for d in devs
+                       if low in d[2].lower()
+                       or low in audiolib.short_name(d[2]).lower()]
+                if len(hit) == 1:
+                    chosen = hit[0]
+                elif not hit:
+                    print(dashboard.line("warn",
+                          "no audio device matches %r (%s)" % (want, listing)),
+                          flush=True)
+                else:
+                    chosen = hit[0]
+                    print(dashboard.line("warn",
+                          "%r matches %d devices (%s); using the first"
+                          % (want, len(hit), listing)), flush=True)
+            if chosen is not None:
+                args.audio_device = chosen[1]
+                device_name = audiolib.short_name(chosen[2])
+            elif len(devs) == 1:
+                chosen = devs[0]
+                args.audio_device = chosen[1]
+                device_name = audiolib.short_name(chosen[2])
+                print(dashboard.line("info", "using the only one there "
+                                     "is: 1 %s" % device_name), flush=True)
+            else:
+                # The system default, not silence. The run is still worth
+                # having without the device that was asked for, and an hour
+                # of detections was once thrown away because a pair of
+                # headphones had been unplugged and the numbering moved.
+                args.audio_device = None
+                print(dashboard.line("info", "falling back to the system "
+                                     "default output"), flush=True)
 
     # Recording is started by hand, so there has to be a hand to start it.
     # A key is read from /dev/tty rather than stdin, because stdin may be the
