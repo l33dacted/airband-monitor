@@ -432,6 +432,20 @@ class Speaker:
     # while it is open. Subtracting all of it leaves holes that warble, so a
     # floor is kept: NR_FLOOR of the original bin survives however much noise
     # was estimated there.
+    # Frames a channel must stay hot, in a row, before the gate opens. The
+    # detector writes an event only after --min-frames of them, about a
+    # second; the gate used to open on one. So a noise spike too short to be
+    # logged still played 0.9 s of hiss, and spikes arriving every half second
+    # each renewed the hang and held the gate open for a run of seconds while
+    # the log stayed empty. Measured over one hour on a quiet channel: six
+    # events written, fifty-nine bursts played, 172 s of noise in the
+    # recording.
+    #
+    # Requiring a few in a row answers it without raising the threshold,
+    # because isolated spikes never accumulate however often they recur.
+    # Three costs 315 ms of latency, since the audio has to be held back that
+    # far to play the frames that proved the case rather than clip them.
+    OPEN_FRAMES = 3
     DENOISE = False
     NR_FFT = 512
     # Subtracting harder concentrates more of what is left into the speech
@@ -510,6 +524,8 @@ class Speaker:
         self._nr_noise = np.zeros(n // 2 + 1, dtype=np.float32)
         self._nr_seen = 0
         self._nr_carry = np.zeros(0, dtype=np.float32)
+        self._live_run = 0
+        self._delay = collections.deque()
         self._nr_tail = np.zeros(n - n // 2, dtype=np.float32)
         self._q = queue.Queue(maxsize=depth)
         self._proc = None
@@ -608,14 +624,32 @@ class Speaker:
                 block, hold, offset = item
                 if offset is not None:
                     self.demod.set_offset(offset)
+                    # A new channel starts its own count. Two hot frames on
+                    # one channel and one on the next are not three in a row
+                    # on either, and should not open the gate on the second.
+                    self._live_run = 0
                 env = self.demod.feed(np.frombuffer(block, dtype="<i2"))
                 env = self._shape(env)
+                # The detector's answer for this frame, and how many frames it
+                # has now said yes to in a row.
+                self._live_run = self._live_run + 1 if hold else 0
+                live = self._live_run >= self.OPEN_FRAMES
+                if self.OPEN_FRAMES > 1:
+                    # Held back by OPEN_FRAMES-1 frames, so the ones that made
+                    # the case are still in hand when it is proved and can be
+                    # played rather than thrown away. Without this the gate
+                    # would open on the third frame and the first two, which
+                    # carry the start of the speech, would already be gone.
+                    self._delay.append(env)
+                    if len(self._delay) < self.OPEN_FRAMES:
+                        continue
+                    env = self._delay.popleft()
                 if self.DENOISE:
                     # Measured before the hold is applied, so the block that
                     # opens the gate is still counted as noise: it is, up to
                     # the moment the detector says otherwise.
                     env = self._denoise(env, not self.gate.open)
-                if hold:
+                if live:
                     self.gate.hold()
                 was_open = self.gate.open
                 open_now = self.gate.open

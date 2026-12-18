@@ -489,6 +489,12 @@ def main(argv=None):
                      help="the speaker's own threshold, if it should be "
                           "stricter than the detector's. The log still gets "
                           "every detection; only what you hear is held back")
+    aud.add_argument("--audio-frames", type=int, default=3, metavar="N",
+                     help="frames a channel must stay hot in a row before the "
+                          "gate opens. 1 opens on the first, which lets "
+                          "through noise spikes too short to be logged as "
+                          "events. Each frame above 1 holds the audio back by "
+                          "one frame so the start is not clipped")
     aud.add_argument("--denoise", action="store_true",
                      help="measure the noise while the squelch is shut and "
                           "subtract it from what comes through while it is open")
@@ -706,6 +712,7 @@ def main(argv=None):
             else:
                 maker = audiolib.Speaker
             maker.DENOISE = args.denoise
+            maker.OPEN_FRAMES = max(1, args.audio_frames)
             speaker = maker(
                 float(chans[sel]) - center, rate, args.audio_rate,
                 hang_s=args.audio_hang, gain=args.audio_gain,

@@ -100,6 +100,7 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--device` | system | audio output: the number `--list-devices` gives it, or any part of its name. That numbering counts only the devices that can be played to, so it is not CoreAudio's own, which also counts microphones. A device that cannot be found is reported and the system default is used; the run carries on and the log is still written |
 | `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
 | `--no-squelch` | off | keep the gate open whatever the detector says, for a carrier that never stops |
+| `--audio-frames` | 3 | frames a channel must stay hot in a row before the gate opens. The log needs `--min-frames` of them, about a second; the gate used to open on one, so a spike too short to be logged still played about a second of noise. The audio is held back by `N-1` frames, 315 ms at the default, so the frames that made the case are played and not clipped |
 | `--audio-threshold` | the detector's | the speaker's own threshold, when it should be stricter. Every detection is still logged; only what is played is held back |
 | `--denoise` | off | measure the noise while the squelch is shut and subtract it from what comes through while it is open. Needs the squelch to close sometimes, so it does nothing under `--no-squelch` |
 | `--audio-bw` | 7000 Hz | channel width to demodulate, as a receiver counts it |
