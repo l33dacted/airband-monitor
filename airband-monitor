@@ -276,17 +276,35 @@ plan_for() {   # $1 low, $2 high -> "mode step what", or nothing
   return 1
 }
 if [[ -n $ONLY && -z $LOW ]]; then
-  OHZ=$(printf '%.0f' $(( ONLY * 1000000 )))
+  # The lowest and highest named, however many were named. Deriving the band
+  # from one channel but not from several meant --band had to be repeated for
+  # no reason the caller could see.
+  OLO=0; OHI=0
+  for f in ${(s:,:)ONLY}; do
+    fhz=$(printf '%.0f' $(( f * 1000000 )))
+    (( OLO == 0 || fhz < OLO )) && OLO=$fhz
+    (( fhz > OHI )) && OHI=$fhz
+  done
   # The same table the ranges use, so one channel and a band around it are
   # not answered differently.
-  OPLAN=$(plan_for $OHZ $OHZ) || OPLAN="nfm 12500 an unlisted range"
+  OPLAN=$(plan_for $OLO $OHI) || OPLAN="nfm 12500 an unlisted range"
   read OMODE OSTEP OWHAT <<< "$OPLAN"
   (( MODE_SET )) || MODE=$OMODE
   STEP=${STEP:-$OSTEP}
-  # A whole number of steps either side, so the named channel lands exactly on
-  # the grid instead of half a channel off it.
-  LOW=$(( OHZ - 80 * STEP )); HIGH=$(( OHZ + 80 * STEP ))
-  say "--only ${ONLY} MHz with no --band: $OWHAT, so $MODE, watching $(( 160 * STEP / 1000 )) kHz around it"
+  # A whole number of steps outside the outermost channels, so each named one
+  # lands exactly on the grid instead of half a channel off it. One channel
+  # gets a wide margin so the panel shows the band it sits in; several already
+  # span one, and widening it there only forces a higher rate for spectrum no
+  # --only channel occupies.
+  ONLYA=(${(s:,:)ONLY}); NONLY=${#ONLYA}
+  MARGIN=80; (( NONLY > 1 )) && MARGIN=4
+  LOW=$(( OLO - MARGIN * STEP )); HIGH=$(( OHI + MARGIN * STEP ))
+  if (( NONLY > 1 )); then
+    say "--only with no --band: $NONLY channels, $OWHAT, so $MODE, watching"
+    more "$(( (HIGH - LOW + STEP) / 1000 )) kHz from $(( LOW / 1000 )) to $(( HIGH / 1000 )) kHz"
+  else
+    say "--only ${ONLY} MHz with no --band: $OWHAT, so $MODE, watching $(( 160 * STEP / 1000 )) kHz around it"
+  fi
 fi
 if [[ -n $LOW ]]; then
   PLAN=$(plan_for $LOW $HIGH) || PLAN=""
