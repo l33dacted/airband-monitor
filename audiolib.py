@@ -376,8 +376,14 @@ class Speaker:
     # was estimated there.
     DENOISE = False
     NR_FFT = 512
-    NR_OVER = 1.6            # take off more than measured, to cover the spread
-    NR_FLOOR = 0.12
+    # Subtracting harder concentrates more of what is left into the speech
+    # band, but every bin driven to the floor and back warbles, and warbling
+    # is worse to listen to than the flat hiss it replaced. Measured on a real
+    # transmission: 1.6 and 0.12 put 73.5 per cent of the power in 300-1000 Hz
+    # with 5.7 dB of block-to-block jitter, these put 67.5 per cent there with
+    # 4.6 dB. The quieter artefact is worth the three points.
+    NR_OVER = 1.3
+    NR_FLOOR = 0.20
     NR_ADAPT = 0.15
     AGC_FALL = 0.7
     AGC_RISE = 0.2

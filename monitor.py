@@ -1046,9 +1046,20 @@ def main(argv=None):
                     live = (sel in hot
                             and float(snr[sel]) >= args.audio_threshold)
                 if not live and hot and nch > 1 and not speaker.gate.open:
-                    sel = sorted(hot)[0]
-                    retune = float(chans[sel]) - center
-                    live = True
+                    # The loudest of them, not the lowest-numbered. sorted()[0]
+                    # followed whichever channel came first in the grid, so a
+                    # quiet one below a busy one won every time simply for
+                    # being lower in frequency.
+                    best = max(hot, key=lambda c: float(snr[c]))
+                    # And it must clear the speaker's own threshold too. Setting
+                    # live here unconditionally let every weak hit through by
+                    # the back door, which is the whole thing --audio-threshold
+                    # exists to stop.
+                    if (args.audio_threshold is None
+                            or float(snr[best]) >= args.audio_threshold):
+                        sel = best
+                        retune = float(chans[sel]) - center
+                        live = True
                 speaker.send(block, live, retune)
 
             if dash.enabled:
