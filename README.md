@@ -53,6 +53,17 @@ Listen to one channel while it runs:
 ./airband-monitor --listen --only xxx.xxx --gain 30 --forever
 ```
 
+## Keys, while it runs
+
+| key | what it does |
+|---|---|
+| `up` `down` `pgup` `pgdn` | scroll the log. `end` returns to live. A terminal keeps nothing that leaves a scrolling region, so the panel holds the log itself and the window's own scrollbar does not reach it |
+| `r` | start and stop a recording |
+| `g` `G` | gain down and up, 3 dB a press |
+| `t` `T` | detector threshold, 0.5 dB a press |
+| `v` `V` | volume |
+| `b` `B` `c` `n` | filter width, captures on and off, grouping on and off |
+
 Press `r` while it is running to start and stop a recording. The ten seconds
 before you pressed it are kept too, so a transmission you decide halfway
 through is worth keeping is not half missing. Files are named by channel and

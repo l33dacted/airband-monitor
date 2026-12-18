@@ -29,7 +29,24 @@ class Keys:
 
     enabled is false whenever that cannot be done, and then nothing here does
     anything, so callers need no branches of their own.
+
+    Arrow and page keys arrive as escape sequences, not as characters, and are
+    delivered under the names below. Feeding them through character by
+    character was worse than ignoring them: an up arrow is ESC [ A, so it fired
+    whatever was bound to "[" and then dropped the "A", which meant pressing up
+    to scroll back scrolled forward instead and looked like nothing happening.
     """
+
+    # The final byte decides; both the normal and the application-cursor form
+    # of each arrow are here because a terminal may send either.
+    SEQS = {
+        "[A": "up", "OA": "up", "[B": "down", "OB": "down",
+        "[C": "right", "OC": "right", "[D": "left", "OD": "left",
+        "[5~": "pgup", "[6~": "pgdn",
+        "[H": "home", "OH": "home", "[1~": "home",
+        "[F": "end", "OF": "end", "[4~": "end",
+    }
+    SEQ_MAX = 6
 
     def __init__(self):
         self.enabled = False
@@ -39,6 +56,7 @@ class Keys:
         self._saved = None
         self._stop = threading.Event()
         self._t = None
+        self._pending = ""
         if termios is None:
             self.reason = "no termios on this platform"
             return
@@ -81,16 +99,57 @@ class Keys:
                 break
             if not data:
                 continue
-            for ch in data.decode("utf8", "ignore"):
+            self._pending += data.decode("utf8", "ignore")
+            for name in self._drain():
                 # Exact first, then case-folded: shift is how a pair of keys
                 # moves a setting both ways, and folding everything down meant
                 # an upper-case bind could never fire.
-                fn = self._binds.get(ch) or self._binds.get(ch.lower())
+                fn = self._binds.get(name) or self._binds.get(name.lower())
                 if fn:
                     try:
                         fn()
                     except Exception:                 # noqa: BLE001
                         pass                          # a key must not end a run
+
+    def _drain(self):
+        """Names for everything complete in the buffer, longest match first.
+
+        A read can split an escape sequence, so an incomplete one is left in
+        the buffer for the next read rather than guessed at. Anything that
+        cannot become a sequence is dropped on the spot, because otherwise one
+        stray escape would swallow every key typed after it.
+        """
+        out = []
+        while self._pending:
+            ch = self._pending[0]
+            if ch != "\x1b":
+                out.append(ch)
+                self._pending = self._pending[1:]
+                continue
+            rest = self._pending[1:]
+            if not rest:
+                return out                       # wait: it may still arrive
+            hit = None
+            for seq, name in self.SEQS.items():
+                if rest.startswith(seq):
+                    hit = (seq, name)
+                    break
+            if hit:
+                out.append(hit[1])
+                self._pending = rest[len(hit[0]):]
+                continue
+            if rest[0] not in "[O":
+                self._pending = rest             # a bare escape: drop it
+                continue
+            if len(rest) < self.SEQ_MAX and not rest[-1].isalpha() and rest[-1] != "~":
+                return out                       # still coming
+            # A sequence this does not know. Swallow it whole rather than
+            # letting its bracket and letter arrive as two keystrokes.
+            end = 1
+            while end < len(rest) and rest[end] not in "~" and not rest[end].isalpha():
+                end += 1
+            self._pending = rest[min(end + 1, len(rest)):]
+        return out
 
     def _close(self):
         if self._fd is not None:

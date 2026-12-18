@@ -38,6 +38,10 @@ BW=""
 AMBW=""
 VOL=""
 DEVICE=""
+DENOISE=0
+NOSQ=0
+ATHR=""
+AFRAMES=""
 RECDIR=""
 LISTEN=0
 RATE_SET=0; [[ -n $RATE ]] && RATE_SET=1
@@ -89,6 +93,16 @@ usage: airband-monitor [--radio bladerf|hackrf] [--total SECONDS|--forever]
             it, or any part of its name. Only the outputs that can be
             played to are numbered, so the count skips the microphones
   --rec     where a recording goes when you press r (default: recordings/)
+  --audio-threshold
+            dB the speaker asks for, when it should be stricter than the
+            detector. Everything is still logged; only what you hear changes.
+  --audio-frames
+            frames a channel must stay hot in a row before you hear it.
+            Default 3. 1 opens on the first and lets noise spikes through.
+  --no-squelch
+            keep the gate open whatever the detector says.
+  --denoise measure the noise while the gate is shut and take it off what
+            comes through while it is open.
   --listen  play what is received and record nothing: silent until a channel
             transmits, as a radio with its squelch set is silent.
 
@@ -152,6 +166,10 @@ while (( $# )); do
     --audio-bw)  AMBW=$2; shift 2 ;;
     --volume)    VOL=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
+    --denoise) DENOISE=1; shift ;;
+    --no-squelch) NOSQ=1; shift ;;
+    --audio-threshold) ATHR=$2; shift 2 ;;
+    --audio-frames)    AFRAMES=$2; shift 2 ;;
     --rec)     RECDIR=$2; shift 2 ;;
     --list-devices) exec python3 "$HERE/monitor.py" --list-audio-devices ;;
     --listen)  LISTEN=1; shift ;;
@@ -427,6 +445,13 @@ if (( LISTEN )); then
   [[ -n $AMBW ]] && EXTRA+=(--audio-bw "$AMBW")
   [[ -n $VOL ]] && EXTRA+=(--audio-gain "$VOL")
   [[ -n $DEVICE ]] && EXTRA+=(--audio-device "$DEVICE")
+  # These four belong to monitor.py, but they are what someone reaches for
+  # while listening, and typing them without -- used to end the run before it
+  # started with "unknown option".
+  (( DENOISE )) && EXTRA+=(--denoise)
+  (( NOSQ )) && EXTRA+=(--no-squelch)
+  [[ -n $ATHR ]] && EXTRA+=(--audio-threshold "$ATHR")
+  [[ -n $AFRAMES ]] && EXTRA+=(--audio-frames "$AFRAMES")
   [[ -n $RECDIR ]] && EXTRA+=(--record-dir "$RECDIR")
   command -v ffplay >/dev/null || {
     echo "--listen needs a player: brew install ffmpeg, or pass your own with" >&2

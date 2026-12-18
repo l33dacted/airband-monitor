@@ -110,7 +110,7 @@ def _keyhelp(speaker, radio):
     bits = []
     if radio.enabled:
         bits += ["gG gain", "bB filter"]
-    bits += ["tT squelch", "c cap", "n group", "[ ] scroll"]
+    bits += ["tT squelch", "c cap", "n group", "\u2191\u2193 scroll"]
     if speaker is not None:
         bits += ["vV vol", "r rec"]
     return "  ".join(bits)
@@ -825,6 +825,16 @@ def main(argv=None):
         keys.bind("B", lambda: _filt(True))
         keys.bind("t", lambda: _bump(args, "threshold", -0.5, 0.0, 60.0))
         keys.bind("T", lambda: _bump(args, "threshold", +0.5, 0.0, 60.0))
+        # The arrows are what a person reaches for, and before they were
+        # parsed an up arrow arrived as its own escape sequence taken apart:
+        # the "[" fired, which scrolls the other way. The brackets stay bound
+        # because they work over a connection that eats escape sequences.
+        keys.bind("up", lambda: dash.scroll(+3))
+        keys.bind("down", lambda: dash.scroll(-3))
+        keys.bind("pgup", lambda: dash.scroll_page(+1))
+        keys.bind("pgdn", lambda: dash.scroll_page(-1))
+        keys.bind("home", lambda: dash.scroll(+10 ** 9))
+        keys.bind("end", dash.scroll_end)
         keys.bind("]", lambda: dash.scroll(+5))
         keys.bind("[", lambda: dash.scroll(-5))
         keys.bind("=", dash.scroll_end)

@@ -460,6 +460,7 @@ class Dashboard:
     def __init__(self, enabled=True, stream=None, min_interval=0.1):
         self._log = collections.deque(maxlen=self.LOG_KEEP)
         self._scroll = 0
+        self._body = 10
         self.stream = stream or sys.stdout
         self.enabled = bool(enabled) and self.stream.isatty()
         self.min_interval = min_interval
@@ -538,6 +539,14 @@ class Dashboard:
 
     def scroll_end(self):
         self._scroll = 0
+
+    def scroll_page(self, sign):
+        """A screenful of the log, whatever that is in this window.
+
+        The panel picks its own height from the window, so a page is not a
+        fixed number of rows: the last drawn log height is used.
+        """
+        self.scroll(sign * max(1, self._body))
 
     def _install(self):
         w = self.stream.write
@@ -749,16 +758,17 @@ class Dashboard:
         if height <= 1:
             return []
         body = height - 1
+        self._body = body
         n = len(self._log)
         # _scroll counts rows back from the newest; 0 is live at the bottom.
         end = max(0, n - self._scroll)
         start = max(0, end - body)
         rows = list(self._log)[start:end]
         if self._scroll and n:
-            note = "%s%d back of %d  \u2191 ] \u2193 [  = live%s" % (
+            note = "%s%d back of %d  \u2191\u2193 move  end = live%s" % (
                 YELLOW, self._scroll, n, OFF)
         else:
-            note = "%s%d line%s  ] to scroll back%s" % (
+            note = "%s%d line%s  \u2191 to scroll back%s" % (
                 DIM, n, "" if n == 1 else "s", OFF)
         out = [self._logdiv(note)]
         for r in rows:
