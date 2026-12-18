@@ -48,7 +48,7 @@ disagree: what you hear is what was written down.
 Listen to one channel while it runs:
 
 ```sh
-./airband-monitor --listen --only xxx.xxx --gain 30 --device 1
+./airband-monitor --listen --only xxx.xxx --gain 30 --device Speakers
 ./airband-monitor --list-devices        # which audio output is which
 ```
 
@@ -96,7 +96,7 @@ The sample rate is chosen to cover whatever was asked for and no more.
 | `--rate` | fits the band | sample rate in Hz |
 | `--only` | all | watch one channel, or a few |
 | `--listen` | off | play the audio |
-| `--device` | system | audio output, from `--list-devices` |
+| `--device` | system | audio output: a number from `--list-devices`, or any part of its name. A name is steadier, because the numbering shifts when a device is plugged in or taken out. A device that cannot be played to is reported and dropped; the run carries on and the log is still written |
 | `--volume` | 1 | multiply the audio. The automatic gain sets the level; this is on top of it |
 | `--no-squelch` | off | keep the gate open whatever the detector says, for a carrier that never stops |
 | `--audio-threshold` | the detector's | the speaker's own threshold, when it should be stricter. Every detection is still logged; only what is played is held back |

@@ -499,9 +499,12 @@ def main(argv=None):
                           "ffplay is used when this is not given")
     aud.add_argument("--audio-wav", metavar="FILE",
                      help="also write everything played to this wav")
-    aud.add_argument("--audio-device", type=int, metavar="N",
-                     help="play to this CoreAudio device instead of the system "
-                          "default; --list-audio-devices prints the numbers")
+    aud.add_argument("--audio-device", metavar="N|NAME",
+                     help="play to this CoreAudio device instead of the "
+                          "system default: a number, or any part of its name. "
+                          "A name is steadier, because the numbering shifts "
+                          "when a device is plugged in or taken out. "
+                          "--list-audio-devices prints both")
     aud.add_argument("--list-audio-devices", action="store_true",
                      help="print the audio devices and exit")
     aud.add_argument("--record-dir", default="recordings", metavar="DIR",
@@ -710,18 +713,50 @@ def main(argv=None):
     device_name = ""
     if args.audio and args.audio_device is not None and not args.audio_cmd:
         devs = audiolib.output_devices()
+        if args.audio_device is not None:
+            try:
+                args.audio_device = int(args.audio_device)
+            except ValueError:
+                want = args.audio_device.lower()
+                hit = [(i, n) for i, n in devs if want in n.lower()]
+                if len(hit) == 1:
+                    args.audio_device = hit[0][0]
+                elif not hit:
+                    print(dashboard.line("warn",
+                          "no audio device matches %r; using the system "
+                          "default" % args.audio_device), flush=True)
+                    args.audio_device = None
+                else:
+                    print(dashboard.line("warn",
+                          "%r matches %d devices (%s); using the first"
+                          % (args.audio_device, len(hit),
+                             ", ".join(str(i) for i, _ in hit))), flush=True)
+                    args.audio_device = hit[0][0]
         for i, n in devs:
             if i == args.audio_device:
                 device_name = n
                 break
         why = audiolib.playable(args.audio_device)
         if why:
-            ok = [str(i) for i, _ in devs if audiolib.playable(i) is None]
-            raise SystemExit(
-                "--audio-device %d cannot be played to: %s\n"
-                "  That numbering covers inputs too. Outputs here: %s\n"
-                "  --list-audio-devices prints the names."
-                % (args.audio_device, why, ", ".join(ok) or "none found"))
+            # Not fatal. The run's job is to watch the band and write the log;
+            # listening is something done on top of that. Exiting here threw
+            # away a whole session's detections because a pair of headphones
+            # had been unplugged and the numbering moved under the index that
+            # was asked for. The device is dropped and the run goes on.
+            ok = [(i, n) for i, n in devs if audiolib.playable(i) is None]
+            print(dashboard.line("warn",
+                  "--audio-device %s cannot be played to: %s. Carrying on "
+                  "without it, so the log is still written. Playable here: %s"
+                  % (args.audio_device, why,
+                     ", ".join("%d %s" % (i, n.split(",")[0][:28])
+                               for i, n in ok) or "none")), flush=True)
+            if len(ok) == 1:
+                args.audio_device = ok[0][0]
+                device_name = ok[0][1]
+                print(dashboard.line("info", "using the only one there is: "
+                                     "%d" % args.audio_device), flush=True)
+            else:
+                args.audio = False
 
     # Recording is started by hand, so there has to be a hand to start it.
     # A key is read from /dev/tty rather than stdin, because stdin may be the
